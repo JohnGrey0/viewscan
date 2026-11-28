@@ -1065,13 +1065,29 @@ function brainFromModel(grid, opts, rest, report) {
   }
   brain = and(brain, dilate(largestComponent(opening(brain, 1.6)), 2.4));
   brain = largestComponent(brain);
-  const grow = Number(mr.grow) || 0;
-  if (grow > 0.2) brain = dilate(brain, grow); else if (grow < -0.2) brain = largestComponent(erode(brain, -grow));
+  // Pad or shave. The distance of every voxel from the outline is worked out in mm (minus
+  // inside, a little blurred to take the grid's stair-steps out), and the surface is traced
+  // where that distance equals the amount asked for. So the edge moves by fractions of a
+  // grid step: 0.1 mm more is 0.1 mm more, on any grid.
+  const grow = Math.abs(Number(mr.grow) || 0) < 0.05 ? 0 : Number(mr.grow);
+  let edge = null;
+  if (grow) {
+    const inv = new Uint8Array(N);
+    for (let i = 0; i < N; i++) inv[i] = brain[i] ? 0 : 1;
+    const dOut = edt(brain), dIn = edt(inv), sd = floatVolume(), far = 12 / VOX;
+    // the outline itself lies half-way between the last voxel inside and the first one outside
+    for (let i = 0; i < N; i++) sd[i] = brain[i] ? -(Math.min(far, Math.sqrt(dIn[i])) - 0.5) * VOX : (Math.min(far, Math.sqrt(dOut[i])) - 0.5) * VOX;
+    edge = gaussian(sd, 0.5);
+    const moved = new Uint8Array(N);
+    for (let i = 0; i < N; i++) if (edge[i] <= grow) moved[i] = 1;
+    brain = grow < 0 ? largestComponent(moved) : moved;
+  }
   const ml = count(brain) * VOX ** 3 / 1000;
   const notes = { ...rest.notes };
   notes.brain = ml < 600 || ml > 2200 ? 'The AI brain model gave an unusual size for this scan. It was trained on T1-weighted scans of the whole head; try “Classic” under “Fine-tune the MRI brain”.' : '';
   const masks = { ...rest.masks, brain }, surfaces = { ...rest.surfaces };
-  if (Math.abs(grow) <= 0.2) surfaces.brain = { field: P, level, width: 1, sign: 1, within: dilate(brain, 1.5) };
+  surfaces.brain = edge ? { field: edge, level: grow, width: 4 * VOX, sign: -1, within: dilate(brain, 1.5) }
+    : { field: P, level, width: 1, sign: 1, within: dilate(brain, 1.5) };
   const used = { tightened: 0, bottom: 0, level, blend: 0, fluid: '', ml: Math.round(ml), slice: grid.slice, model: ai.key };
   return { masks, notes, surfaces, used, outline: brain, fine: grid.field, parts: part };
 }

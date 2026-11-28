@@ -161,6 +161,9 @@ kbd { background: #0d1322; border: 1px solid var(--line); border-radius: 5px; pa
 :is(#mr-more, #ai-more) output { width: 84px; font-size: 12px; white-space: nowrap; }
 :is(#mr-more, #ai-more) .btn { margin: 8px 0 5px; width: 100%; }
 :is(#mr-more, #ai-more) .hint { margin: 4px 0 6px; }
+#a-default { display: flex; gap: 8px; align-items: center; color: var(--dim); font-size: 12.5px; margin-bottom: 5px; }
+#a-default span { flex: 1; }
+#ai-more #a-forget { width: auto; flex: none; margin: 0; padding: 4px 9px; font-size: 12.5px; }
 :is(#mr-more, #ai-more) select { min-width: 0; flex: 1; }
 :is(#mr-more, #ai-more) #m-preset-why { color: var(--text); opacity: 0.85; }
 :is(#mr-more, #ai-more) .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; vertical-align: -1px; }
