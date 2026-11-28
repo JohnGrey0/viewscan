@@ -237,12 +237,10 @@ Mac mini with `./up.sh viewscan`. Port 8130 belongs to the Manhwa Reader.
   study partners) sees the repaired scan; the trainer does not do this. Hand-made marks are tied
   to one layout: `loadFix` drops marks whose saved origin differs.
 - The owner's good result on the scout (2026-11-27): scout model, fine grid, crisp, padded 1 mm.
-- AI finder "Pad or shave" is a true distance (`brainFromModel` in `segworker.js`): a signed
-  distance from the outline in mm, lightly blurred, and the surface is traced where it equals
-  the amount asked for, so 0.1 mm steps are real on any grid ("Fine steps", `#a-fine`, pref
-  `aifine`; the owner asked). Before, the mask was grown by whole voxels: +0.5 did nothing on
-  a 1 mm grid, and the old "+1 mm" on the 0.7 mm grid equals +0.8 mm now (measured, same
-  volume and surface area). At exactly 0 the surface still comes from the network's own answer.
+- The owner tried 0.1 mm steps for the AI finder's "Pad or shave" (a signed distance field
+  instead of growing the mask by whole voxels) and asked for it to be taken out again: half
+  millimeters are enough. Note the mask is grown by whole voxels, so +0.5 does nothing on a
+  1 mm grid and "+1 mm" on the 0.7 mm grid is about 0.8 mm in truth.
 - "Save as my default for ..." (`#a-save`, `aiDefault`, `aidef.<thick|scout|fine>` from
   `scanShape`; the owner asked): the finder, its settings, the detail and the finish for that
   sort of scan. `loadMethod` uses it only for a series with no settings of its own.

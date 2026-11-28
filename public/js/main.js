@@ -883,7 +883,7 @@ const AUTO_WHY = { thick: 'Picked for this scan because its slices are far apart
 /** The brain finder in use: the dropdown's choice, with "Auto" worked out. */
 function chosenModel(stack = app.volume?.stack) { const v = $('#m-model').value; return v === 'auto' ? autoModel(stack) : v; }
 const AI_DEFAULT = { level: 0, grow: 0, stump: 8, study: 0 };
-const readAiRaw = () => ({ level: Number($('#a-level').value), grow: Math.round(Number($('#a-grow').value) * 10) / 10, stump: Number($('#a-stump').value), study: $('#a-study').checked ? 1 : 0 });
+const readAiRaw = () => ({ level: Number($('#a-level').value), grow: Number($('#a-grow').value), stump: Number($('#a-stump').value), study: $('#a-study').checked ? 1 : 0 });
 // a study model (one that takes several series in at once) always looks at the other series
 const studyModel = (model) => !!(OWN[model] && OWN[model].inputs > 1);
 const aiFromRaw = (model, a) => ({ model, folds: a.level / 5, grow: a.grow, stump: a.stump, study: a.study || studyModel(model) ? 1 : 0 });
@@ -916,13 +916,10 @@ async function studyVolumes(stack, say = () => {}) {
 }
 function showAi(a) {
   const out = (id, text) => { $(id).parentElement.querySelector('output').textContent = text; };
-  // "Fine steps": tenths of a millimeter on "Pad or shave" (also switched on by a value that needs them)
-  const fine = $('#a-fine').checked || Math.abs(a.grow * 2 - Math.round(a.grow * 2)) > 1e-6;
-  $('#a-fine').checked = fine; $('#a-grow').step = fine ? '0.1' : '0.5';
   $('#a-level').value = a.level; $('#a-grow').value = a.grow; $('#a-stump').value = a.stump; $('#a-study').checked = !!a.study;
   $('#a-study-row').style.display = studyPartners(app.volume?.stack).length && !studyModel($('#m-model').value) ? '' : 'none';
   out('#a-level', a.level === 0 ? 'normal' : a.level > 0 ? `stricter +${a.level}` : `looser ${a.level}`);
-  out('#a-grow', a.grow === 0 ? 'none' : `${a.grow > 0 ? '+' : ''}${Math.round(a.grow * 10) / 10} mm`);
+  out('#a-grow', a.grow === 0 ? 'none' : `${a.grow > 0 ? '+' : ''}${a.grow} mm`);
   out('#a-stump', a.stump >= 30 ? 'all of it' : `${a.stump} mm`);
 }
 // what each AI model is good for, in a line
@@ -1068,13 +1065,6 @@ function initMr() {
   for (const id of ['#a-level', '#a-grow', '#a-stump']) $(id).addEventListener('input', () => { setMethod($('#m-model').value, readAiRaw()); requestPreview(); });
   $('#a-study').onchange = () => { setMethod($('#m-model').value, readAiRaw()); requestPreview(); };
   $('#a-reset').onclick = () => { setMethod($('#m-model').value, AI_DEFAULT); requestPreview(); };
-  $('#a-fine').checked = store.get('aifine', '') === '1';
-  $('#a-fine').onchange = (e) => {
-    store.set('aifine', e.target.checked ? '1' : '');
-    const a = readAiRaw();
-    if (!e.target.checked) a.grow = Math.round(a.grow * 2) / 2; // back onto the half-millimeter steps
-    setMethod($('#m-model').value, a); requestPreview();
-  };
   $('#a-save').onclick = () => {
     const stack = app.volume?.stack;
     if (!stack) return;
@@ -1370,7 +1360,7 @@ function bestVariants(stack) {
     const models = [top, ...own.filter((m) => m.auto).map((m) => m.key), ...own.slice(0, Math.max(0, firstAuto)).map((m) => m.key), 'partsBig'].filter((k, i, a) => k !== 'classic' && a.indexOf(k) === i);
     for (const [i, m] of models.entries()) {
       add(aiVariant(m, {}, 'crisp', 0.7)); add(aiVariant(m, { level: 2 }, 'crisp', 0.7)); add(aiVariant(m, {}, 'smooth', 0.7));
-      if (i === 0) { add(aiVariant(m, { grow: 0.8 }, 'crisp', 0.7)); add(aiVariant(m, { level: 1 }, 'crisp', 0.7)); add(aiVariant(m, {}, 'clean')); add(aiVariant(m, {}, 'raw', 0.7)); } // padded 0.8 mm (shown as 1 mm before padding became a true distance): what the owner liked on his scout with the scout model
+      if (i === 0) { add(aiVariant(m, { grow: 1 }, 'crisp', 0.7)); add(aiVariant(m, { level: 1 }, 'crisp', 0.7)); add(aiVariant(m, {}, 'clean')); add(aiVariant(m, {}, 'raw', 0.7)); } // padded 1 mm: what the owner liked on his scout with the scout model
     }
   }
   for (const i of [0, 1, 3]) add(MR_VARIANTS[i]); // classic: automatic, the owner's favorite, fine and crisp with the deepest folds

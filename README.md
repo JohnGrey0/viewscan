@@ -232,12 +232,10 @@ Hospitals draw top-down and front pictures as if facing the patient, so the pati
 is on the right of the screen (the L and R letters at the edges say which side is which).
 **Left on left** in the toolbar mirrors those pictures, so left is on the left.
 
-## Fine steps and your own default for the AI brain finder
+## Your own default for the AI brain finder
 
 Under **Fine-tune the AI model**:
 
-- Tick **Fine steps for pad or shave (0.1 mm)** to move the surface out or in by tenths of a
-  millimeter instead of halves.
 - **Save as my default for ...** remembers the brain finder, its settings, the detail and the
   finish for this sort of scan (overview, thick-slice or detailed). Other scans of that sort
   then start with them; a series you have already set up keeps its own. **Forget it** removes
