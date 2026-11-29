@@ -53,8 +53,8 @@ Mac mini with `./up.sh viewscan`. Port 8130 belongs to the Manhwa Reader.
 
 ## Open items
 
-- JPEG 2000 / JPEG-LS need a WebAssembly codec (`registerCodec` in `pixels.js` is
-  the hook); vendoring third-party code needs the owner's OK first.
+- JPEG-LS and High-Throughput JPEG 2000 are not decoded (`registerCodec` in `pixels.js`
+  is the hook); vendoring third-party code needs the owner's OK first.
 - Enhanced multi-frame files with per-frame positions are implemented but not
   yet tested on real data.
 - Cleaned models are closed and single-shell, but Surface Nets leaves a few
@@ -244,3 +244,11 @@ Mac mini with `./up.sh viewscan`. Port 8130 belongs to the Manhwa Reader.
 - "Save as my default for ..." (`#a-save`, `aiDefault`, `aidef.<thick|scout|fine>` from
   `scanShape`; the owner asked): the finder, its settings, the detail and the finish for that
   sort of scan. `loadMethod` uses it only for a series with no settings of its own.
+- JPEG 2000 (`codecs/jpeg2000.js`, transfer syntaxes .4.90 and .4.91; the owner's hand X-rays
+  are stored this way) is this project's own decoder, no third-party code: markers, packet
+  headers, the MQ decoder, both wavelets, all progression orders. Checked bit for bit against
+  the uncompressed copies of the public samples (`test/run.mjs`) and against Pillow's decoder.
+  One thing the standard does not make obvious: a lossless encoder may leave out the last
+  bit-plane of a block when "the middle of what is left" already gives the right value, so
+  the middle is taken for lossless data too (`decodeBlock`). Not read, with a clear error:
+  HTJ2K, regions of interest, PPM/PPT, POC, components of different sizes.

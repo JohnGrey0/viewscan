@@ -71,8 +71,8 @@ play as a film, save a panel as PNG.
 |---|---|
 | Scan types | CT, MRI, and other grayscale or color DICOM images |
 | File layouts | one file per slice, and multi-frame files (enhanced CT/MR) |
-| Compression | uncompressed, lossless JPEG, RLE, deflate, 8-bit JPEG |
-| Not yet | JPEG 2000, JPEG-LS, 12-bit lossy JPEG (reported per image, nothing crashes) |
+| Compression | uncompressed, lossless JPEG, JPEG 2000 (lossless and lossy), RLE, deflate, 8-bit JPEG |
+| Not yet | JPEG-LS, High-Throughput JPEG 2000, 12-bit lossy JPEG (reported per image, nothing crashes) |
 | Geometry | tilted-gantry CT, uneven slice spacing, several passes or echoes in one series |
 
 ## How the models are made

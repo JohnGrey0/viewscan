@@ -41,7 +41,7 @@ for (const [ref, others] of groups) {
     catch (err) { if (err instanceof UnsupportedError) skip(`${o}: ${err.message}`); else ok(false, `${o}: ${err.message}`); }
   }
 }
-for (const name of ['CT_small.dcm', 'JPEG-LL.dcm', 'image_dfl.dcm', 'rtdose.dcm', 'MR-SIEMENS-DICOM-WithOverlays.dcm']) {
+for (const name of ['CT_small.dcm', 'JPEG-LL.dcm', 'JPEG2000.dcm', 'image_dfl.dcm', 'rtdose.dcm', 'MR-SIEMENS-DICOM-WithOverlays.dcm']) {
   if (!has(name)) { skip(name); continue; }
   try {
     const r = await frames(name);

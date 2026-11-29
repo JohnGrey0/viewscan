@@ -8,8 +8,9 @@ import { TS, num, str } from './dicom.js';
 import { frameInfo } from './series.js';
 import { decodeJpegLossless } from './codecs/jpegll.js';
 import { decodeRle } from './codecs/rle.js';
+import { decodeJpeg2000 } from './codecs/jpeg2000.js';
 
-// Extension point for codecs this file does not implement (JPEG 2000, JPEG-LS):
+// Extension point for codecs this file does not implement (JPEG-LS, HTJ2K):
 // registerCodec([transferSyntaxUID], async (bytes, info) => ({ data, signed })).
 const external = new Map();
 export function registerCodec(transferSyntaxes, fn) {
@@ -19,7 +20,6 @@ export function registerCodec(transferSyntaxes, fn) {
 const TS_NAMES = {
   [TS.JPEG_EXTENDED]: 'JPEG Extended (12-bit lossy)',
   [TS.JPEG_LS]: 'JPEG-LS', [TS.JPEG_LS_NEAR]: 'JPEG-LS',
-  [TS.JPEG_2000_LOSSLESS]: 'JPEG 2000', [TS.JPEG_2000]: 'JPEG 2000',
   '1.2.840.10008.1.2.4.201': 'HTJ2K', '1.2.840.10008.1.2.4.202': 'HTJ2K', '1.2.840.10008.1.2.4.203': 'HTJ2K',
   '1.2.840.10008.1.2.4.100': 'MPEG-2 video', '1.2.840.10008.1.2.4.102': 'MPEG-4 video',
 };
@@ -117,6 +117,10 @@ export async function decodeFrame(ds, f = 0, opts = {}) {
       raw = decodeJpegLossless(frag).data;
     } else if (ts === TS.RLE) {
       raw = decodeRle(frag, rows, cols, spp, bps);
+    } else if (ts === TS.JPEG_2000_LOSSLESS || ts === TS.JPEG_2000) {
+      const r = decodeJpeg2000(frag);
+      if (r.width !== cols || r.height !== rows || r.components !== spp) throw new Error('JPEG 2000: the picture does not have the size the file says');
+      raw = r.data; rawSigned = r.signed;
     } else if (ts === TS.JPEG_BASELINE || (ts === TS.JPEG_EXTENDED && jpegPrecision(frag) <= 8)) {
       rgba = await decodeBrowserJpeg(frag, rows, cols);
       if (spp === 1) { raw = new Uint8Array(npx); for (let i = 0; i < npx; i++) raw[i] = rgba[i * 4]; rgba = null; }
