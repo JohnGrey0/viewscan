@@ -518,10 +518,12 @@ function synthesize(comp) {
  * @returns {{ width, height, components, depth, signed, data }} samples of all components in turn
  *   (Uint8Array up to 8 bits, else Int16Array / Uint16Array, or 32-bit above 16 bits)
  */
-export function decodeJpeg2000(bytes) {
+export function decodeJpeg2000(bytes, expect) {
   const cs = parse(bytes), s = cs.siz, nc = s.comps.length, c0 = s.comps[0];
   if (s.comps.some((c) => c.dx !== c0.dx || c.dy !== c0.dy)) no('components of different sizes');
   const ox = Math.ceil(s.x0 / c0.dx), oy = Math.ceil(s.y0 / c0.dy), width = Math.ceil(s.x1 / c0.dx) - ox, height = Math.ceil(s.y1 / c0.dy) - oy;
+  // `expect` (optional): the number of samples the caller wants; any other size is refused before allocating
+  if (expect !== undefined && width * height * nc !== expect) throw new Error('JPEG 2000: the picture does not have the size the file says');
   const depth = c0.depth, signed = c0.signed;
   const Out = depth <= 8 && !signed ? Uint8Array : depth <= 16 ? (signed ? Int16Array : Uint16Array) : signed ? Int32Array : Uint32Array;
   const data = new Out(width * height * nc);

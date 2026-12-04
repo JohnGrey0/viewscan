@@ -71,9 +71,15 @@ async function headerOf(file, size) {
     const magic = len >= 132 && buf.toString('latin1', 128, 132) === 'DICM';
     if (!magic && !isDcm) return null;
     let ds = await readDicom(new Uint8Array(buf.buffer, buf.byteOffset, len), { stopAtPixel: true, partial: true });
-    if (ds._truncated && size > len) { // header longer than the head we read
-      const all = await fsp.readFile(file);
-      ds = await readDicom(new Uint8Array(all.buffer, all.byteOffset, all.length), { stopAtPixel: true });
+    // Header longer than the head we read (enhanced multi-frame files can carry megabytes of
+    // per-frame data): read 16 times more each round instead of the whole file at once,
+    // since the rest is pixel data that can run to gigabytes.
+    for (let have = len; ds._truncated && size > have;) {
+      have = Math.min(size, have * 16);
+      const more = Buffer.allocUnsafe(have);
+      const { bytesRead } = await fh.read(more, 0, have, 0);
+      ds = await readDicom(new Uint8Array(more.buffer, more.byteOffset, bytesRead), { stopAtPixel: true, partial: bytesRead < size });
+      if (bytesRead < have) break; // the file got shorter while we read it
     }
     return summarize(ds);
   } catch {
@@ -140,8 +146,15 @@ async function buildIndex() {
   for (const [project, list] of byProject) for (const st of organize(list)) state.studies.push({ ...st, project });
   state.files = files;
   state.status = 'ready';
-  await fsp.mkdir(CACHE_DIR, { recursive: true });
-  await fsp.writeFile(CACHE_FILE, JSON.stringify({ version: CACHE_VERSION, files: fresh }));
+  // The index is only a speed-up: a full or read-only cache folder must not take the library
+  // down. Written to a side file and renamed, so a crash mid-write leaves the old index whole.
+  try {
+    await fsp.mkdir(CACHE_DIR, { recursive: true });
+    await fsp.writeFile(CACHE_FILE + '.tmp', JSON.stringify({ version: CACHE_VERSION, files: fresh }));
+    await fsp.rename(CACHE_FILE + '.tmp', CACHE_FILE);
+  } catch (err) {
+    console.error(`Could not save the header index in ${CACHE_DIR}: ${err.message}`);
+  }
   const nSeries = state.studies.reduce((n, s) => n + s.series.length, 0);
   console.log(`Indexed ${files.size} DICOM files (${paths.length} checked, ${reused} from cache) → ${state.studies.length} studies, ${nSeries} series in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 }
@@ -231,7 +244,8 @@ const server = http.createServer(async (req, res) => {
       'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp',
     });
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file).pipe(res);
+    // a file locked or removed after the stat (a network share does this) must not stop the server
+    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
   } catch (err) {
     send(res, 500, String(err.message || err));
   }

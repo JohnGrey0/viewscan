@@ -8,16 +8,36 @@ class Pool {
     this.queue = [];
     this.jobs = new Map();
     this.seq = 0;
-    for (let i = 0; i < n; i++) {
-      const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-      w.onmessage = (ev) => this.done(w, ev.data);
-      w.onerror = (ev) => console.error('worker error', ev.message);
-      this.idle.push(w);
-    }
+    this.size = 0;
+    for (let i = 0; i < n; i++) this.idle.push(this.spawn());
+  }
+  spawn() {
+    const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+    this.size++;
+    w.onmessage = (ev) => this.done(w, ev.data);
+    // A worker that dies (its code failed to load, or it ran out of memory on a file) never
+    // answers: fail the file it had, so the series ends with an error instead of loading
+    // forever. One that died on a file is replaced; with no workers left, waiting files fail.
+    w.onerror = (ev) => {
+      console.error('worker error', ev.message);
+      w.terminate();
+      this.size--;
+      this.idle = this.idle.filter((x) => x !== w);
+      const job = this.jobs.get(w.job);
+      if (job) {
+        this.jobs.delete(w.job);
+        job.reject(new Error(ev.message || 'The image reader stopped unexpectedly'));
+        this.idle.push(this.spawn());
+        this.pump();
+      }
+      if (!this.size) for (const j of this.queue.splice(0)) j.reject(new Error('The image reader could not start'));
+    };
+    return w;
   }
   /** Lower `prio` runs first. */
   run(task, prio = 5) {
     return new Promise((resolve, reject) => {
+      if (!this.size) return reject(new Error('The image reader could not start'));
       const job = { id: ++this.seq, task, prio, resolve, reject };
       let i = this.queue.length;
       while (i > 0 && this.queue[i - 1].prio > prio) i--;
@@ -30,12 +50,14 @@ class Pool {
       const w = this.idle.pop();
       const job = this.queue.shift();
       this.jobs.set(job.id, job);
+      w.job = job.id;
       w.postMessage({ id: job.id, ...job.task });
     }
   }
   done(w, msg) {
     const job = this.jobs.get(msg.id);
     this.jobs.delete(msg.id);
+    w.job = 0;
     this.idle.push(w);
     this.pump();
     if (!job) return;

@@ -6,6 +6,7 @@
 !/test/
 !/server.js
 !/package.json
+!/VERSION
 !/start.bat
 !/start.sh
 !/Dockerfile

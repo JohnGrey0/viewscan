@@ -134,7 +134,7 @@ kbd { background: #0d1322; border: 1px solid var(--line); border-radius: 5px; pa
 /* sidebar header: project picker, sorting; resize handle */
 #sidebar { display: flex; flex-direction: column; overflow: hidden; }
 #library { flex: 1; overflow-y: auto; min-height: 0; }
-#side-head { padding: 8px 10px; border-bottom: 1px solid var(--line); background: #10172a; display: grid; gap: 6px; }
+#side-head { padding: 8px 10px; border-bottom: 1px solid var(--line); background: #10172a; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .side-row { display: flex; gap: 8px; align-items: center; }
 #side-head select { flex: 1; min-width: 0; background: #0d1322; border: 1px solid var(--line); border-radius: 7px; padding: 5px 6px; }
 #project { font-weight: 700; border-color: #2b6f8a !important; }

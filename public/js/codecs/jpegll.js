@@ -19,7 +19,8 @@ function buildTable(counts, symbols) {
   return lut;
 }
 
-export function decodeJpegLossless(data) {
+/** `expect` (optional): the number of samples the caller wants; any other size is refused before allocating. */
+export function decodeJpegLossless(data, expect) {
   let pos = 0;
   const end = data.length;
   if (data[0] !== 0xff || data[1] !== 0xd8) throw new Error('JPEG: missing SOI');
@@ -80,6 +81,7 @@ export function decodeJpegLossless(data) {
   if (comps.some((c) => c.h !== 1 || c.v !== 1)) throw new Error('JPEG lossless: subsampling not supported');
 
   const nc = scan.sel.length;
+  if (expect !== undefined && width * height * nc !== expect) throw new Error('JPEG: the picture does not have the size the file says');
   const out = precision > 8 ? new Uint16Array(width * height * nc) : new Uint8Array(width * height * nc);
   const luts = scan.sel.map((s) => {
     if (!tables[s.table]) throw new Error('JPEG: missing Huffman table');

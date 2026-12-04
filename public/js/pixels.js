@@ -26,6 +26,8 @@ const TS_NAMES = {
 
 export class UnsupportedError extends Error {}
 
+const MAX_SAMPLES = 1 << 26; // 67M samples per frame, e.g. 8192 x 8192 grayscale
+
 function frameFragments(ds, f, nFrames) {
   const frags = ds._pixel.fragments;
   if (!frags || !frags.length) throw new Error('No pixel data fragments');
@@ -91,6 +93,10 @@ export async function decodeFrame(ds, f = 0, opts = {}) {
   const fi = frameInfo(ds, f);
   const base = { rows, cols, ipp: fi.ipp, iop: fi.iop, ps: fi.ps, thick: fi.thick };
 
+  if (!(rows > 0 && cols > 0)) throw new Error('The file does not say how big the image is');
+  // Buffers are sized from these numbers before any pixel is read: a damaged or hostile
+  // header must not make a tiny file ask for gigabytes (the largest real images are ~25M pixels).
+  if (npx * spp > MAX_SAMPLES) throw new UnsupportedError(`The image is too large (${cols} x ${rows})`);
   if (bitsAlloc !== 8 && bitsAlloc !== 16 && bitsAlloc !== 32) throw new UnsupportedError(`${bitsAlloc}-bit pixels are not supported`);
   const bps = bitsAlloc / 8;
 
@@ -114,11 +120,13 @@ export async function decodeFrame(ds, f = 0, opts = {}) {
   } else {
     const frag = frameFragments(ds, f, nFrames);
     if (ts === TS.JPEG_LOSSLESS || ts === TS.JPEG_LOSSLESS_SV1) {
-      raw = decodeJpegLossless(frag).data;
+      const r = decodeJpegLossless(frag, npx * spp);
+      if (r.width !== cols || r.height !== rows || r.components !== spp) throw new Error('JPEG: the picture does not have the size the file says');
+      raw = r.data;
     } else if (ts === TS.RLE) {
       raw = decodeRle(frag, rows, cols, spp, bps);
     } else if (ts === TS.JPEG_2000_LOSSLESS || ts === TS.JPEG_2000) {
-      const r = decodeJpeg2000(frag);
+      const r = decodeJpeg2000(frag, npx * spp);
       if (r.width !== cols || r.height !== rows || r.components !== spp) throw new Error('JPEG 2000: the picture does not have the size the file says');
       raw = r.data; rawSigned = r.signed;
     } else if (ts === TS.JPEG_BASELINE || (ts === TS.JPEG_EXTENDED && jpegPrecision(frag) <= 8)) {

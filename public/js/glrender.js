@@ -168,7 +168,14 @@ export class GLRenderer {
     this.meshBuf = new WeakMap();
     this.vao = gl.createVertexArray();
     this.maxTex = gl.getParameter(gl.MAX_3D_TEXTURE_SIZE);
-    this.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.vol = null; this.lab = null; this.fix = null; this.progs = {}; });
+    // A graphics driver reset loses every texture, buffer and program. Forget them all, so
+    // the next draw after the context comes back uploads the scan and the models again.
+    const reset = () => {
+      this.vol = null; this.lab = null; this.fix = null; this.progs = {};
+      this.volTex = null; this.labTex = null; this.fixTex = null; this.meshBuf = new WeakMap();
+    };
+    this.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); reset(); });
+    this.canvas.addEventListener('webglcontextrestored', () => { reset(); this.vao = gl.createVertexArray(); });
   }
   prog(kind) {
     const key = kind + (this.volFloat ? 'F' : 'I');

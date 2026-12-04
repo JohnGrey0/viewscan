@@ -248,8 +248,12 @@ export async function readDicom(bytes, opts = {}) {
       const e = dv.getUint16(c.off + 2, true);
       const vr = String.fromCharCode(bytes[c.off + 4], bytes[c.off + 5]);
       let len, hdr;
-      if (LONG_VR.has(vr)) { len = dv.getUint32(c.off + 8, true); hdr = 12; } else { len = dv.getUint16(c.off + 6, true); hdr = 8; }
-      if (e === 0x0010) meta.ts = latin1(bytes, c.off + hdr, len).replace(/[\0 ]+$/, '');
+      if (LONG_VR.has(vr)) {
+        if (c.off + 12 > bytes.length) break;
+        len = dv.getUint32(c.off + 8, true); hdr = 12;
+      } else { len = dv.getUint16(c.off + 6, true); hdr = 8; }
+      if (c.off + hdr + len > bytes.length) break; // cut short or a bogus length: never read past the buffer
+      if (e === 0x0010) meta.ts = latin1(bytes, c.off + hdr, Math.min(len, 64)).replace(/[\0 ]+$/, '');
       c.off += hdr + len;
     }
     ds._ts = meta.ts || TS.EXPLICIT_LE;
