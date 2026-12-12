@@ -23,6 +23,16 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+    logging:
+      options: { max-size: "5m", max-file: "3" }
 
 volumes:
   viewscan-cache:
+
+networks:
+  # A fixed address range (the one this network already had). A network left to choose can be
+  # handed the home network's addresses, which cuts every container off from it.
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/16
