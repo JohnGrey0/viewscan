@@ -21,6 +21,7 @@ button, select, input { font: inherit; color: inherit; }
 .btn { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; white-space: nowrap; }
 .btn:hover { border-color: var(--accent); }
 .btn.ghost { background: transparent; }
+.btn.toggled { color: var(--accent); border-color: #1f5f58; background: #10272b; }
 .btn.primary { background: linear-gradient(135deg, #14b8a6, #6366f1); border-color: transparent; color: #fff; font-weight: 600; }
 .btn.primary:hover { filter: brightness(1.12); }
 .btn.big { width: 100%; padding: 10px; font-size: 15px; margin-top: 8px; }

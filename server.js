@@ -26,8 +26,10 @@ const PUBLIC = path.join(ROOT, 'public');
 const CACHE_DIR = process.env.CACHE_DIR || path.join(ROOT, '.cache');
 const SCANS_DIR = path.resolve(process.env.SCANS_DIR || ROOT);
 const BASIC_AUTH = process.env.BASIC_AUTH || '';
+const BASIC_AUTH_HASH = BASIC_AUTH ? crypto.createHash('sha256').update(Buffer.from(BASIC_AUTH, 'utf8')).digest() : null;
 const CACHE_FILE = path.join(CACHE_DIR, 'index.json');
 const FIX_DIR = path.join(CACHE_DIR, 'fixes'); // marks made by hand on the slices ("Fix brain"): one file per series, never in a scan folder
+const MAX_FIX_BYTES = 4 * 1024 * 1024;
 const PORT = Number(process.env.PORT || 8127);
 const HOST = process.env.HOST || '127.0.0.1';
 const CACHE_VERSION = 5;
@@ -55,6 +57,7 @@ async function walk(dir, out) {
   let entries;
   try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
   for (const e of entries) {
+    if (e.name.startsWith('.')) continue;
     const p = path.join(dir, e.name);
     if (e.isDirectory()) await walk(p, out);
     else if (e.isFile() && !SKIP_EXT.has(path.extname(e.name).toLowerCase()) && e.name.toUpperCase() !== 'DICOMDIR') out.push(p);
@@ -171,28 +174,72 @@ const MIME = {
   '.ico': 'image/x-icon', '.wasm': 'application/wasm', '.onnx': 'application/octet-stream', '.bin': 'application/octet-stream',
 };
 
+const SEC_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+};
+
 function send(res, code, body, headers = {}) {
-  res.writeHead(code, { 'Cache-Control': 'no-store', ...headers });
+  res.writeHead(code, { ...SEC_HEADERS, 'Cache-Control': 'no-store', ...headers });
   res.end(body);
+}
+
+function sameOrigin(req) {
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
+  const from = req.headers.origin;
+  if (from === undefined) return true;
+  if (!from || from === 'null') return false;
+  try { return new URL(from).host === req.headers.host; }
+  catch { return false; }
+}
+
+function validFixMarks(marks) {
+  if (!marks || typeof marks !== 'object' || Array.isArray(marks)) return false;
+  if (!Array.isArray(marks.dims) || marks.dims.length !== 3 || !marks.dims.every((n) => Number.isInteger(n) && n > 0 && n <= 4096)) return false;
+  if (typeof marks.gz !== 'string' || !marks.gz.length || !/^[A-Za-z0-9+/=]+$/.test(marks.gz)) return false;
+  if (marks.v !== undefined && marks.v !== 1) return false;
+  for (const k of ['origin', 'dx', 'dy', 'dz']) {
+    if (marks[k] !== undefined && (!Array.isArray(marks[k]) || marks[k].length !== 3 || !marks[k].every((n) => typeof n === 'number' && Number.isFinite(n)))) return false;
+  }
+  if (marks.marks !== undefined && (!Number.isInteger(marks.marks) || marks.marks < 0)) return false;
+  return true;
 }
 
 const server = http.createServer(async (req, res) => {
   try {
-    const url = new URL(req.url, 'http://x');
-    const p = decodeURIComponent(url.pathname);
-    const savingFix = req.method === 'PUT' && p.startsWith('/api/fix/'); // the only thing the page may write
-    if (req.method !== 'GET' && req.method !== 'HEAD' && !savingFix) return send(res, 405, 'Method not allowed');
+    let url, p;
+    try {
+      url = new URL(req.url, 'http://x');
+      p = decodeURIComponent(url.pathname);
+    } catch {
+      return send(res, 400, 'Bad request');
+    }
+    const savingFix = req.method === 'PUT' && p.startsWith('/api/fix/');
+    const rescanning = req.method === 'POST' && p === '/api/library/rescan';
+    if (req.method !== 'GET' && req.method !== 'HEAD' && !savingFix && !rescanning) return send(res, 405, 'Method not allowed');
     if (p === '/healthz') return send(res, 200, state.status === 'error' ? 'error' : 'ok', { 'Content-Type': 'text/plain' });
-    if (BASIC_AUTH) {
-      const given = Buffer.from((req.headers.authorization || '').replace(/^Basic /i, ''), 'base64');
-      const want = Buffer.from(BASIC_AUTH);
-      if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+    if (BASIC_AUTH_HASH) {
+      const auth = req.headers.authorization || '';
+      const ok = /^Basic /i.test(auth) && crypto.timingSafeEqual(
+        crypto.createHash('sha256').update(Buffer.from(auth.slice(6).trim(), 'base64')).digest(),
+        BASIC_AUTH_HASH,
+      );
+      if (!ok) {
         return send(res, 401, 'Login needed', { 'WWW-Authenticate': 'Basic realm="Viewscan", charset="UTF-8"' });
       }
     }
 
+    if (rescanning) {
+      if (!sameOrigin(req)) return send(res, 403, 'Forbidden');
+      startIndex();
+      const body = { status: state.status, scanned: state.scanned, total: state.total, error: state.error };
+      return send(res, 202, JSON.stringify(body), { 'Content-Type': 'application/json' });
+    }
+
     if (p === '/api/library') {
-      if (url.searchParams.has('rescan')) startIndex();
       const body = state.status === 'ready'
         ? { status: 'ready', studies: state.studies, roots: state.roots.map((r) => path.basename(r)) }
         : { status: state.status, scanned: state.scanned, total: state.total, error: state.error };
@@ -207,14 +254,15 @@ const server = http.createServer(async (req, res) => {
         const body = await fsp.readFile(file).catch(() => null);
         return send(res, 200, body || 'null', { 'Content-Type': 'application/json' }); // null: no marks saved for this series
       }
-      // only this page may save: a request from another site carries that site's Origin
-      const from = req.headers.origin;
-      if (from && new URL(from).host !== req.headers.host) return send(res, 403, 'Forbidden');
+      if (!sameOrigin(req)) return send(res, 403, 'Forbidden');
+      const ct = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (ct !== 'application/json') return send(res, 415, 'Unsupported media type');
       const chunks = []; let size = 0;
-      for await (const c of req) { size += c.length; if (size > 64e6) return send(res, 413, 'Too large'); chunks.push(c); }
+      for await (const c of req) { size += c.length; if (size > MAX_FIX_BYTES) return send(res, 413, 'Too large'); chunks.push(c); }
       const body = Buffer.concat(chunks);
-      const marks = JSON.parse(body.toString('utf8'));
-      if (!marks || !Array.isArray(marks.dims) || typeof marks.gz !== 'string') return send(res, 400, 'Not a set of marks');
+      let marks;
+      try { marks = JSON.parse(body.toString('utf8')); } catch { return send(res, 400, 'Invalid JSON'); }
+      if (!validFixMarks(marks)) return send(res, 400, 'Not a set of marks');
       await fsp.mkdir(FIX_DIR, { recursive: true });
       await fsp.writeFile(file + '.tmp', body);
       await fsp.rename(file + '.tmp', file);
@@ -226,7 +274,7 @@ const server = http.createServer(async (req, res) => {
       if (!f) return send(res, 404, 'Unknown file');
       const etag = `"${f.size}-${Math.round(f.mtime)}"`;
       if (req.headers['if-none-match'] === etag) return send(res, 304, null, { ETag: etag, 'Cache-Control': 'private, max-age=86400' });
-      res.writeHead(200, { 'Content-Type': 'application/dicom', 'Content-Length': f.size, ETag: etag, 'Cache-Control': 'private, max-age=86400' });
+      res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/dicom', 'Content-Length': f.size, ETag: etag, 'Cache-Control': 'private, max-age=86400' });
       if (req.method === 'HEAD') return res.end();
       return fs.createReadStream(f.path).on('error', () => res.destroy()).pipe(res);
     }
@@ -238,6 +286,7 @@ const server = http.createServer(async (req, res) => {
     const st = await fsp.stat(file).catch(() => null);
     if (!st || !st.isFile()) return send(res, 404, 'Not found');
     res.writeHead(200, {
+      ...SEC_HEADERS,
       'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
       'Content-Length': st.size, 'Cache-Control': 'no-cache',
       // lets the page use SharedArrayBuffer / threads if a codec wants them
@@ -247,7 +296,9 @@ const server = http.createServer(async (req, res) => {
     // a file locked or removed after the stat (a network share does this) must not stop the server
     fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
   } catch (err) {
-    send(res, 500, String(err.message || err));
+    console.error(err);
+    if (!res.headersSent) send(res, 500, 'Internal server error');
+    else res.destroy();
   }
 });
 

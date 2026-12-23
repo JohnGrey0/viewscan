@@ -3,11 +3,18 @@
 // The folder defaults to test/fixtures, or the VIEWSCAN_FIXTURES environment variable.
 // Files that are not present are skipped, so the test runs with whatever samples you have.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
+import zlib from 'node:zlib';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readDicom, num } from '../public/js/dicom.js';
 import { summarize, organize } from '../public/js/series.js';
 import { decodeFrame, UnsupportedError } from '../public/js/pixels.js';
+import { decodeRle } from '../public/js/codecs/rle.js';
+import { decodeJpeg2000 } from '../public/js/codecs/jpeg2000.js';
+import { Volume } from '../public/js/volume.js';
 
 const dir = process.argv[2] || process.env.VIEWSCAN_FIXTURES || path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 let failed = 0, passed = 0, skipped = 0;
@@ -87,6 +94,179 @@ if (has('emri_small.dcm')) {
   // an RLE frame of a few bytes that says it is 30000 x 30000 (would ask for gigabytes)
   const rle = Buffer.alloc(66); rle.writeUInt32LE(1, 0); rle.writeUInt32LE(64, 4); rle[64] = 0x81;
   await fails('RLE frame claiming 30000 x 30000', image('1.2.840.10008.1.2.5', 30000, 30000, rle), /too large/);
+
+  // Deflated DICOM bomb exceeding maxInflateBytes throws cleanly (not _truncated)
+  {
+    const raw = Buffer.alloc(128 * 1024);
+    const deflated = zlib.deflateRawSync(raw);
+    const dcm = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1.99'), deflated]);
+    let errMsg = '';
+    try { await readDicom(new Uint8Array(dcm), { maxInflateBytes: 16384 }); }
+    catch (err) { errMsg = err.message; }
+    ok(/size limit/i.test(errMsg), `deflate bomb rejected cleanly: ${errMsg}`);
+  }
+
+  // Deeply nested sequences (> 32) throw cleanly (not _truncated)
+  {
+    const sqOpen = Buffer.from([0x08, 0x00, 0x15, 0x11, 0x53, 0x51, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0x00, 0xe0, 0xff, 0xff, 0xff, 0xff]);
+    const deep = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'), ...Array.from({ length: 40 }, () => sqOpen)]);
+    let errMsg = '';
+    try { await readDicom(new Uint8Array(deep)); }
+    catch (err) { errMsg = err.message; }
+    ok(/too deep/i.test(errMsg), `deeply nested sequences rejected cleanly: ${errMsg}`);
+  }
+
+  // Fixed-length sequence item whose inner LONG_VR header crosses itemEnd (c.off + 12 > end)
+  {
+    const truncLong = Buffer.from([0x08, 0x00, 0x99, 0x99, 0x4f, 0x42, 0, 0, 0, 0]); // 10 bytes (< 12) for OB
+    const sq = Buffer.concat([
+      Buffer.from([0x08, 0x00, 0x15, 0x11, 0x53, 0x51, 0, 0]), // SQ
+      Buffer.from([18, 0, 0, 0]), // seq length = 8 (item hdr) + 10 (item body)
+      Buffer.from([0xfe, 0xff, 0x00, 0xe0, 10, 0, 0, 0]), // item length = 10
+      truncLong,
+      el(0x10, 0x10, 'PN', 'AFTER_SEQ '), // trailing data past seqEnd
+    ]);
+    const dcm = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'), sq]);
+    const ds = await readDicom(new Uint8Array(dcm));
+    ok(ds._truncated === true && ds['00100010'] === undefined, 'fixed-length sequence stops at item end when LONG_VR header overflows end');
+  }
+
+  // RLE decoder hardening: short header, out-of-bounds offsets, and 32-bit samples
+  {
+    let shortErr = '';
+    try { decodeRle(new Uint8Array(32), 2, 2, 1, 1); } catch (e) { shortErr = e.message; }
+    ok(/too short/i.test(shortErr), `RLE short header rejected: ${shortErr}`);
+
+    const badOff = new Uint8Array(64);
+    const dv = new DataView(badOff.buffer);
+    dv.setUint32(0, 2, true); dv.setUint32(4, 64, true); dv.setUint32(8, 200, true);
+    let oobErr = '';
+    try { decodeRle(badOff, 2, 2, 1, 1); } catch (e) { oobErr = e.message; }
+    ok(/out of bounds/i.test(oobErr), `RLE out-of-bounds offset rejected: ${oobErr}`);
+
+    // 4-byte sample (1x1 pixel = 0x12345678, 4 segments MSB first)
+    const rle32 = new Uint8Array(72);
+    const dv32 = new DataView(rle32.buffer);
+    dv32.setUint32(0, 4, true);
+    dv32.setUint32(4, 64, true); dv32.setUint32(8, 66, true); dv32.setUint32(12, 68, true); dv32.setUint32(16, 70, true);
+    rle32.set([0, 0x12, 0, 0x34, 0, 0x56, 0, 0x78], 64);
+    const out32 = decodeRle(rle32, 1, 1, 1, 4);
+    ok(out32 instanceof Uint32Array && out32[0] === 0x12345678, `RLE 32-bit returns Uint32Array (${out32.constructor.name} 0x${out32[0].toString(16)})`);
+  }
+
+  // BitsStored === 0 rejected cleanly
+  {
+    const bs0 = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'),
+      el(0x28, 2, 'US', us(1)), el(0x28, 0x10, 'US', us(2)), el(0x28, 0x11, 'US', us(2)),
+      el(0x28, 0x100, 'US', us(16)), el(0x28, 0x101, 'US', us(0)), el(0x7fe0, 0x10, 'OB', Buffer.alloc(8))]);
+    await fails('BitsStored === 0', bs0, /Invalid BitsStored/i);
+  }
+
+  // Truncated JPEG 2000 packet header must terminate quickly (no infinite loop in TagTree)
+  {
+    const soc = [0xff, 0x4f];
+    const siz = [0xff, 0x51, 0, 41, 0, 0, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7, 1, 1];
+    const cod = [0xff, 0x52, 0, 12, 0, 0, 0x00, 0x20, 0, 0, 2, 2, 0, 1]; // 32 layers
+    const qcd = [0xff, 0x5c, 0, 4, 0x40, 0x40];
+    const sot = [0xff, 0x90, 0, 10, 0, 0, 0, 0, 0, 15, 0, 1, 0xff, 0x93, 0x80]; // 1-byte truncated packet starting with bit=1
+    const j2k = new Uint8Array([...soc, ...siz, ...cod, ...qcd, ...sot]);
+    const t0 = performance.now();
+    const res = decodeJpeg2000(j2k, 64);
+    ok(res.width === 8 && res.height === 8 && performance.now() - t0 < 500, 'truncated JPEG 2000 packet header terminates quickly');
+  }
+
+  // Singular volume geometry (inv3 det === 0) must not produce NaN/Infinity
+  {
+    const fakeStack = {
+      uid: 1, cols: 2, rows: 2, n: 2, unit: 'HU',
+      desc: { layout: 'regular', ps: [1, 1] },
+      buffer: new Int16Array(8),
+      frames: [
+        { ipp: [0, 0, 0], iop: [1, 0, 0, 0, 1, 0], ps: [1, 1] },
+        { ipp: [0, 0, 0], iop: [1, 0, 0, 0, 1, 0], ps: [1, 1] }, // duplicate position -> dz = [0,0,0]
+      ],
+    };
+    const vol = new Volume(fakeStack);
+    const flat = vol.inv.flat();
+    ok(flat.every(Number.isFinite), 'Volume inv3 guards singular matrix without NaN/Infinity');
+  }
+
+  // Server security tests (ephemeral server with empty temp folders, no live data)
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'viewscan-test-'));
+    const scansDir = path.join(tmp, 'scans');
+    const cacheDir = path.join(tmp, 'cache');
+    fs.mkdirSync(scansDir);
+    const port = 18900 + Math.floor(Math.random() * 900);
+    const serverPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'server.js');
+    const child = spawn(process.execPath, [serverPath], {
+      env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', SCANS_DIR: scansDir, CACHE_DIR: cacheDir, BASIC_AUTH: 'user:secret123' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const req = (method, reqPath, headers = {}, body = null) => new Promise((resolve, reject) => {
+      const r = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+      });
+      r.on('error', reject);
+      if (body) r.write(body);
+      r.end();
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const deadline = setTimeout(() => reject(new Error('server did not start')), 8000);
+        child.stdout.on('data', (d) => { if (d.toString().includes('Viewscan')) { clearTimeout(deadline); resolve(); } });
+        child.on('exit', (code) => { clearTimeout(deadline); reject(new Error(`server exited ${code}`)); });
+      });
+      const auth = 'Basic ' + Buffer.from('user:secret123').toString('base64');
+      const authLower = 'basic ' + Buffer.from('user:secret123').toString('base64');
+      const host = `127.0.0.1:${port}`;
+
+      const hz = await req('GET', '/healthz');
+      ok(hz.status === 200 && hz.headers['x-content-type-options'] === 'nosniff' && hz.headers['x-frame-options'] === 'SAMEORIGIN'
+        && hz.headers['referrer-policy'] === 'no-referrer' && !!hz.headers['content-security-policy'], 'server /healthz returns 200 with security headers');
+
+      const noAuth = await req('GET', '/api/library');
+      const badScheme = await req('GET', '/api/library', { Authorization: Buffer.from('user:secret123').toString('base64') });
+      const wrongPass = await req('GET', '/api/library', { Authorization: 'Basic ' + Buffer.from('user:x').toString('base64') });
+      const okAuth = await req('GET', '/api/library', { Authorization: auth });
+      const okLower = await req('GET', '/api/library', { Authorization: authLower });
+      ok(noAuth.status === 401 && badScheme.status === 401 && wrongPass.status === 401 && okAuth.status === 200 && okLower.status === 200,
+        'server BASIC_AUTH requires ^Basic and rejects invalid/missing credentials');
+
+      const idx = await req('GET', '/', { Authorization: auth });
+      ok(idx.status === 200 && idx.headers['cross-origin-opener-policy'] === 'same-origin'
+        && idx.headers['cross-origin-embedder-policy'] === 'require-corp'
+        && idx.headers['x-content-type-options'] === 'nosniff' && !!idx.headers['content-security-policy'],
+        'server static files keep COOP/COEP and include security headers');
+
+      const badPct = await req('GET', '/%E0%A4%A', { Authorization: auth });
+      ok(badPct.status === 400, `malformed percent-encoding returns 400 (got ${badPct.status})`);
+
+      const rescanNullOrigin = await req('POST', '/api/library/rescan', { Authorization: auth, Host: host, Origin: 'null' });
+      const rescanCrossSite = await req('POST', '/api/library/rescan', { Authorization: auth, Host: host, 'Sec-Fetch-Site': 'cross-site' });
+      const rescanOk = await req('POST', '/api/library/rescan', { Authorization: auth, Host: host, Origin: `http://${host}` });
+      ok(rescanNullOrigin.status === 403 && rescanCrossSite.status === 403 && rescanOk.status === 202,
+        'POST /api/library/rescan enforces same-origin and rejects Origin: null');
+
+      const fixNullOrigin = await req('PUT', '/api/fix/s1', { Authorization: auth, Host: host, Origin: 'null', 'Content-Type': 'application/json' }, '{}');
+      const fixBadCt = await req('PUT', '/api/fix/s1', { Authorization: auth, Host: host, Origin: `http://${host}`, 'Content-Type': 'text/plain' }, '{}');
+      const fixBadJson = await req('PUT', '/api/fix/s1', { Authorization: auth, Host: host, Origin: `http://${host}`, 'Content-Type': 'application/json' }, '{bad');
+      const fixBadShape = await req('PUT', '/api/fix/s1', { Authorization: auth, Host: host, Origin: `http://${host}`, 'Content-Type': 'application/json' }, JSON.stringify({ dims: [1, 2], gz: '!!' }));
+      const fixTooBig = await req('PUT', '/api/fix/s1', { Authorization: auth, Host: host, Origin: `http://${host}`, 'Content-Type': 'application/json' }, 'x'.repeat(4 * 1024 * 1024 + 16));
+      const validBody = JSON.stringify({ v: 1, dims: [8, 8, 8], origin: [0, 0, 0], dx: [1, 0, 0], dy: [0, 1, 0], dz: [0, 0, 1], marks: 1, gz: 'H4sIAAAAAAAAA2NgGAWjYBSMglEwCogHAwA=' });
+      const fixOk = await req('PUT', '/api/fix/s1', { Authorization: auth, Host: host, Origin: `http://${host}`, 'Content-Type': 'application/json' }, validBody);
+      const fixRead = await req('GET', '/api/fix/s1', { Authorization: auth });
+      ok(fixNullOrigin.status === 403 && fixBadCt.status === 415 && fixBadJson.status === 400 && fixBadShape.status === 400
+        && fixTooBig.status === 413 && fixOk.status === 200 && fixRead.body === validBody,
+        'PUT /api/fix validates origin/null, content-type, JSON shape, and 4 MB cap');
+    } finally {
+      child.kill();
+      await new Promise((r) => child.once('exit', r));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
 }
 console.log(`\n${passed} passed, ${failed} failed, ${skipped} skipped`);
 process.exit(failed || !passed ? 1 : 0);

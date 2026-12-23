@@ -16,6 +16,7 @@ function inv3(c0, c1, c2) {
   // inverse of the matrix whose columns are c0,c1,c2; returned as rows
   const r0 = cross(c1, c2), r1 = cross(c2, c0), r2 = cross(c0, c1);
   const det = dot(c0, r0);
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
   return [mul(r0, 1 / det), mul(r1, 1 / det), mul(r2, 1 / det)];
 }
 

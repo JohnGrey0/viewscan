@@ -118,7 +118,10 @@ class TagTree {
     for (let L = this.levels.length - 1; L >= 0; L--) {
       const lv = this.levels[L], i = (y >> L) * lv.w + (x >> L);
       if (low > lv.low[i]) lv.low[i] = low; else low = lv.low[i];
-      while (low < limit && low < lv.val[i]) { if (rd.bit()) lv.val[i] = low; else low++; }
+      while (low < limit && low < lv.val[i]) {
+        if (rd.pos >= rd.d.length && !rd.ct) return false;
+        if (rd.bit()) lv.val[i] = low; else low++;
+      }
       lv.low[i] = low;
     }
     return this.levels[0].val[leaf] < limit;
@@ -246,7 +249,10 @@ function readPackets(data, cod, comps) {
           if (!cb.included) {
             cb.included = true;
             let z = 1;
-            while (!pr.zero.below(rd, i, z)) z++;
+            while (!pr.zero.below(rd, i, z)) {
+              if (rd.pos >= data.length && !rd.ct) return;
+              z++;
+            }
             cb.zero = z - 1;
           }
           let n = 1;

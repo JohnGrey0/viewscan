@@ -83,7 +83,8 @@ export async function decodeFrame(ds, f = 0, opts = {}) {
   const rows = num(ds, '00280010'), cols = num(ds, '00280011');
   const spp = num(ds, '00280002', 1);
   const bitsAlloc = num(ds, '00280100', 16);
-  const bitsStored = Math.min(num(ds, '00280101', bitsAlloc), bitsAlloc);
+  const rawBitsStored = num(ds, '00280101', bitsAlloc);
+  const bitsStored = Math.min(Math.floor(rawBitsStored), bitsAlloc);
   const signed = num(ds, '00280103', 0) === 1;
   const photo = str(ds, '00280004', 'MONOCHROME2');
   const planar = num(ds, '00280006', 0) === 1;
@@ -98,6 +99,7 @@ export async function decodeFrame(ds, f = 0, opts = {}) {
   // header must not make a tiny file ask for gigabytes (the largest real images are ~25M pixels).
   if (npx * spp > MAX_SAMPLES) throw new UnsupportedError(`The image is too large (${cols} x ${rows})`);
   if (bitsAlloc !== 8 && bitsAlloc !== 16 && bitsAlloc !== 32) throw new UnsupportedError(`${bitsAlloc}-bit pixels are not supported`);
+  if (!(bitsStored >= 1 && bitsStored <= bitsAlloc)) throw new Error(`Invalid BitsStored (${rawBitsStored})`);
   const bps = bitsAlloc / 8;
 
   let raw;         // interleaved samples

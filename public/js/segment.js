@@ -146,25 +146,39 @@ export function gpuReady() {
  * @param {(fraction:number, text:string)=>void} onProgress
  */
 export function buildModels(vol, optsIn, onProgress) {
-  const { others, fix, ...opts } = optsIn; // other series of the study (volumes) and marks made by hand: used here, not sent to every worker
+  const { others, fix, signal, ...opts } = optsIn; // other series of the study (volumes), marks made by hand, and optional AbortSignal: used here, not sent to every worker
   const t0 = performance.now();
   const workers = [];
-  const stop = () => { for (const w of workers) w.terminate(); };
+  const abortErr = () => Object.assign(new Error('Build canceled'), { name: 'AbortError' });
+  const stop = () => { for (const w of workers) w.terminate(); workers.length = 0; };
+  if (signal?.aborted) return Promise.reject(abortErr());
+  const checkAbort = () => { if (signal?.aborted) throw abortErr(); };
+  let onAbort = null;
+  if (signal) {
+    onAbort = () => stop();
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
   const run = (message, transfer, onMessage) => new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortErr());
     const w = newWorker();
     workers.push(w);
+    const abort = () => { w.terminate(); reject(abortErr()); };
+    signal?.addEventListener('abort', abort, { once: true });
+    const cleanup = () => signal?.removeEventListener('abort', abort);
     w.onmessage = (ev) => {
       const m = ev.data;
       if (m.type === 'progress') return onMessage(m);
-      if (m.type === 'error') return reject(new Error(m.error.split('\n')[0]));
+      cleanup();
       w.terminate();
+      if (m.type === 'error') return reject(new Error(m.error.split('\n')[0]));
       resolve(m);
     };
-    w.onerror = (e) => reject(new Error(e.message || 'The model builder stopped unexpectedly'));
+    w.onerror = (e) => { cleanup(); w.terminate(); reject(new Error(e.message || 'The model builder stopped unexpectedly')); };
     w.postMessage(message, transfer);
   });
 
   return (async () => {
+    checkAbort();
     // opts.alone: build without helper threads; opts.helpers: use at most this many.
     // Used when many builds run side by side (the compare grid) and share the cores.
     const pool = opts.alone ? [] : startHelpers(Math.min(helperCount(), opts.helpers ?? Infinity));
@@ -178,12 +192,14 @@ export function buildModels(vol, optsIn, onProgress) {
       try { ai = await brainAnswer(vol, opts.mr.model, (p, text) => onProgress(p * 0.3, text), opts.mr.study ? others || [] : []); }
       catch (err) { aiNote = `The AI brain model could not run (${err.message}); the classic method was used instead.`; }
     }
+    checkAbort();
     const segOpts = ai ? { ...opts, ai: { labels: ai.labels, prob: ai.prob, c0: ai.c0, axes: ai.axes, classes: ai.classes, key: ai.key, cereb: ai.cereb } } : opts;
     const seg = await run({
       type: 'segment',
       vol: { nx: vol.nx, ny: vol.ny, nz: vol.nz, data: vol.data, origin: vol.origin, dx: vol.dx, dy: vol.dy, dz: vol.dz, basis: vol.basis },
       opts: fix ? { ...segOpts, fix } : segOpts, ports: segPorts,
     }, segPorts, (m) => onProgress(ai ? 0.3 + m.p * 0.4 : m.p * 0.75, m.text));
+    checkAbort();
     if (aiNote) for (const pt of seg.parts) if (pt.key === 'brain') pt.note = pt.note ? aiNote + ' ' + pt.note : aiNote;
 
     const { X, Y, Z, VOX } = seg.dims;
@@ -207,6 +223,7 @@ export function buildModels(vol, optsIn, onProgress) {
         onProgress(0.6 + 0.4 * (done / seg.parts.length), [...doing.values()].pop());
       }).then((r) => { r.item.seconds = (performance.now() - tSeg) / 1000; done++; doing.delete(part.key); onProgress(0.6 + 0.4 * (done / seg.parts.length), done < seg.parts.length ? [...doing.values()].pop() || 'Building the models…' : 'Finishing…'); return r; });
     }));
+    checkAbort();
 
     // color overlay for the slices: one bit per part
     const labels = new Uint8Array(X * Y * Z);
@@ -224,7 +241,10 @@ export function buildModels(vol, optsIn, onProgress) {
       seconds: (performance.now() - t0) / 1000,
       timing: { findParts: (tSeg - t0) / 1000, buildParts: (performance.now() - tSeg) / 1000, threads: pool.length + 1 },
     };
-  })().finally(stop);
+  })().finally(() => {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    stop();
+  });
 }
 
 /** Binary STL. Coordinates are the scan's own patient coordinates (LPS) in millimeters. */

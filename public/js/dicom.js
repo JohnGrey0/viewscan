@@ -61,6 +61,9 @@ const NUM_READERS = {
 const UNDEFINED = 0xffffffff;
 const STOP = Symbol('stop');
 const MAX_VALUE_BYTES = 4096; // longer plain values are skipped (never needed for display)
+const MAX_DEPTH = 32; // caps nested sequences against stack overflow / cyclic inputs
+const MAX_INFLATE_HEADER = 8 * 1024 * 1024; // 8 MB cap for deflated header scans
+const MAX_INFLATE_FULL = 256 * 1024 * 1024; // 256 MB cap for deflated full files
 
 class Truncated extends Error {}
 
@@ -77,6 +80,7 @@ function makeDecoder(charset) {
 }
 
 function readDataset(c, end, out, depth) {
+  if (depth > MAX_DEPTH) throw new Error('DICOM sequence nesting is too deep');
   const { dv, bytes } = c;
   while (c.off + 8 <= end) {
     const start = c.off;
@@ -93,7 +97,7 @@ function readDataset(c, end, out, depth) {
       if (c.off + 8 > end) throw new Truncated();
       vr = String.fromCharCode(bytes[c.off + 4], bytes[c.off + 5]);
       if (LONG_VR.has(vr)) {
-        if (c.off + 12 > bytes.length) throw new Truncated();
+        if (c.off + 12 > end) throw new Truncated();
         len = dv.getUint32(c.off + 8, c.le);
         c.off += 12;
       } else {
@@ -117,8 +121,8 @@ function readDataset(c, end, out, depth) {
       // Sequence. A UN element of undefined length is an implicit-VR sequence.
       const saved = [c.explicit, c.le];
       if (vr === 'UN') { c.explicit = false; c.le = true; }
-      const seqEnd = len === UNDEFINED ? bytes.length : c.off + len;
-      if (len !== UNDEFINED && seqEnd > bytes.length) throw new Truncated();
+      const seqEnd = len === UNDEFINED ? end : c.off + len;
+      if (len !== UNDEFINED && seqEnd > end) throw new Truncated();
       const items = [];
       while (c.off + 8 <= seqEnd) {
         const ig = dv.getUint16(c.off, c.le);
@@ -130,10 +134,10 @@ function readDataset(c, end, out, depth) {
         if (ie !== 0xe000) continue;
         const item = {};
         if (il === UNDEFINED) {
-          if (readDataset(c, bytes.length, item, depth + 1) === STOP) return STOP;
+          if (readDataset(c, seqEnd, item, depth + 1) === STOP) return STOP;
         } else {
           const itemEnd = c.off + il;
-          if (itemEnd > bytes.length) throw new Truncated();
+          if (itemEnd > seqEnd) throw new Truncated();
           readDataset(c, itemEnd, item, depth + 1);
           c.off = itemEnd;
         }
@@ -145,7 +149,7 @@ function readDataset(c, end, out, depth) {
     }
 
     const valueEnd = c.off + len;
-    if (valueEnd > bytes.length) {
+    if (valueEnd > end) {
       c.off = start;
       throw new Truncated();
     }
@@ -201,21 +205,29 @@ function readFragments(c) {
   return frags;
 }
 
-async function inflateRaw(bytes) {
+async function inflateRaw(bytes, maxBytes = MAX_INFLATE_FULL) {
   // Read chunk by chunk and keep what was produced: deflated files are padded
   // after the end of the stream, which strict decoders report as an error.
   const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
   const chunks = [];
   let total = 0;
+  let tooLarge = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      chunks.push(value); total += value.length;
+      total += value.length;
+      if (total > maxBytes) {
+        tooLarge = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
     }
   } catch (err) {
     if (!total) throw err;
   }
+  if (tooLarge) throw new Error(`Deflated DICOM data exceeds size limit (${maxBytes} bytes)`);
   const out = new Uint8Array(total);
   let o = 0;
   for (const c of chunks) { out.set(c, o); o += c.length; }
@@ -264,7 +276,8 @@ export async function readDicom(bytes, opts = {}) {
   }
 
   if (ds._ts === TS.DEFLATE_LE) {
-    const inflated = await inflateRaw(bytes.subarray(c.off));
+    const maxBytes = opts.maxInflateBytes ?? (opts.stopAtPixel ? MAX_INFLATE_HEADER : MAX_INFLATE_FULL);
+    const inflated = await inflateRaw(bytes.subarray(c.off), maxBytes);
     bytes = inflated;
     dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     c.bytes = bytes; c.dv = dv; c.off = 0;

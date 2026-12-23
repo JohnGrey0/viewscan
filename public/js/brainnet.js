@@ -261,6 +261,9 @@ async function getDevice(bytes) {
   const limit = Math.min(most, Math.max(bytes, 1 << 28));
   const device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize: limit, maxBufferSize: limit } });
   const make = (code) => device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' } });
+  if (gpu && gpu.device) {
+    try { gpu.device.destroy(); } catch { /* already lost or destroyed */ }
+  }
   gpu = { adapter, device, limit, conv: make(CONV), head: make(HEAD), lost: false };
   device.lost.then(() => { if (gpu && gpu.device === device) gpu.lost = true; });
   return gpu;

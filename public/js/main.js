@@ -163,9 +163,13 @@ app.api = { openStack: (...a) => openStack(...a), setMode: (m) => setMode(m) }; 
 async function loadLibrary(rescan = false) {
   const splash = $('#splash');
   splash.classList.remove('hidden');
-  for (let first = true; ; first = false) {
+  if (rescan) {
+    try { await fetch('/api/library/rescan', { method: 'POST' }); }
+    catch { /* polling below reports the connection problem */ }
+  }
+  for (;;) {
     let res;
-    try { res = await (await fetch('/api/library' + (rescan && first ? '?rescan=1' : ''))).json(); }
+    try { res = await (await fetch('/api/library')).json(); }
     catch { $('#splash-text').textContent = 'Cannot reach the Viewscan server. Is it still running?'; await sleep(1500); continue; }
     if (res.status === 'ready') {
       app.sources.set('server', { type: 'server' });
@@ -200,6 +204,11 @@ function getStack(study, series, desc) {
   evict();
   return s;
 }
+function freeStackMeshes(s) {
+  if (app.gl && s.models) {
+    for (const it of s.models.items) if (it.mesh) app.gl.freeMesh(it.mesh);
+  }
+}
 function evict() {
   const inUse = new Set(app.views.map((v) => v.stack).filter(Boolean));
   if (app.volume) inUse.add(app.volume.stack);
@@ -210,6 +219,7 @@ function evict() {
     const s = old.shift();
     total -= s.bytes;
     pool.cancel((t) => t.stack === s.uid);
+    freeStackMeshes(s);
     app.stacks.delete(s.key);
   }
 }
@@ -428,6 +438,7 @@ function setMode(mode) {
     app.mode = '2d';
     const stack = app.volume?.stack;
     app.volume = null;
+    if (app.gl) { app.gl.setVolume(null); app.gl.setLabels(null); app.gl.setFix(null); }
     applyMode();
     if (stack) { app.views[0].setStack(stack); }
   }
@@ -1314,7 +1325,7 @@ const MR_VARIANTS = [
   { label: 'Cut off low, deep folds', set: { bottom: 165, folds: 4 }, finish: 'smooth' },
   { label: 'Overall shape only', set: { folds: -6 }, finish: 'smooth' },
 ];
-const cmp = { run: 0, tiles: [], queue: [], busy: 0, used: 0, load: 0, done: 0, cam: null, radius: 100, vol: null, fit: 1, t0: 0 };
+const cmp = { run: 0, abort: null, tiles: [], queue: [], busy: 0, used: 0, load: 0, done: 0, cam: null, radius: 100, vol: null, fit: 1, t0: 0 };
 // AI versions: every network, each with mixes of its own settings (how sure it must
 // be, pad or shave, how much brain stem) and of finish and grid.
 const OWN_KEYS = []; // home-trained models
@@ -1475,7 +1486,8 @@ function drawCompare() {
   }
 }
 function closeCompare(keepTile) {
-  cmp.run++; cmp.others = null; // anything still being built is ignored when it arrives
+  cmp.run++; cmp.others = null; // anything still being built is aborted and ignored
+  cmp.abort?.abort(); cmp.abort = null;
   for (const t of cmp.tiles) if (t !== keepTile && t.item && t.item.mesh) app.gl.freeMesh(t.item.mesh);
   cmp.tiles = []; cmp.queue = [];
   $('#compare').hidden = true;
@@ -1486,13 +1498,21 @@ function chooseCompare(tile, asDefault) {
   const preset = MR_PRESETS.find((p) => JSON.stringify(Object.entries(p.set).sort()) === JSON.stringify(Object.entries(v.set).sort()));
   const raw = { ...MR_DEFAULT, ...v.set, preset: preset ? preset.key : 'custom' };
   const how = v.model || 'classic';
-  if (asDefault && how === 'classic') store.set(kindKey(stack), JSON.stringify(raw));
   // the finish and the grid are part of the look, so the panel takes them over too
   const fin = CMP_FINISH[v.finish || 'clean'];
   $('#seg-finish').value = fin.name;
   showFinish(fin.values);
   store.set('finish', JSON.stringify({ name: fin.name, values: fin.values }));
   if (v.voxel) $('#seg-detail').value = String(v.voxel);
+  if (asDefault) {
+    if (how === 'classic') store.set(kindKey(stack), JSON.stringify(raw));
+    else store.set(aiDefKey(stack), JSON.stringify({
+      model: how,
+      ai: { ...AI_DEFAULT, ...(v.ai || {}) },
+      voxel: v.voxel || Number($('#seg-detail').value),
+      finish: { name: fin.name, values: fin.values },
+    }));
+  }
   const prev = stack.models;
   if (prev) for (const it of prev.items) if (it.mesh) app.gl.freeMesh(it.mesh);
   const t = TARGETS.find((x) => x.key === 'brain');
@@ -1505,8 +1525,13 @@ function chooseCompare(tile, asDefault) {
     if (how === 'classic') applyMr(raw, false);
     renderModels();
     setR3('show', 'models');
-  } else store.set('mr.' + stack.id, JSON.stringify(raw));
-  toast(asDefault ? `Using “${v.label}” here, and from now on as the starting point for every ${kindName(stack)} scan.` : `Using “${v.label}” for this series.`);
+  } else {
+    store.set('mr.' + stack.id, JSON.stringify(raw));
+    store.set('model.' + stack.id, how);
+    if (how !== 'classic') store.set('ai.' + stack.id, JSON.stringify({ ...AI_DEFAULT, ...(v.ai || {}) }));
+  }
+  const defDesc = how === 'classic' ? `every ${kindName(stack)} scan` : (SHAPE_NAME[scanShape(stack)] || SHAPE_NAME.fine);
+  toast(asDefault ? `Using “${v.label}” here, and from now on as the starting point for ${defDesc}.` : `Using “${v.label}” for this series.`);
 }
 /** Add versions to the grid and start building them. */
 function addCompare(variants) {
@@ -1551,18 +1576,23 @@ function addCompare(variants) {
   };
   const runOne = async (tile) => {
     const v = tile.variant;
+    const parentSig = cmp.abort?.signal;
+    if (parentSig?.aborted) return;
+    const tileCtl = new AbortController();
+    const onParentAbort = () => tileCtl.abort();
+    parentSig?.addEventListener('abort', onParentAbort, { once: true });
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; tileCtl.abort(); }, 300000);
     tile.status.textContent = 'Building…';
     try {
       const how = v.model === 'auto' ? autoModel(stack) : v.model || 'classic';
       const opts = buildOptions(stack, ['brain'], how === 'classic' ? { model: how, ...mrFromRaw({ ...MR_DEFAULT, ...v.set }) } : aiFromRaw(how, { ...AI_DEFAULT, ...(v.ai || {}) }));
       if (opts.mr.study) opts.others = await (cmp.others || (cmp.others = studyVolumes(stack)));
+      if (tileCtl.signal.aborted) return;
       opts.finish = { ...CMP_FINISH[v.finish || 'clean'].values };
       if (v.voxel) opts.voxel = v.voxel;
       // a build that never answers (its worker died without a word) must not hold up the rest
-      const result = await Promise.race([
-        buildModels(vol, { ...opts, alone: need(v) < 2, helpers: need(v) - 1 }, (p, text) => { if (run === cmp.run) tile.status.textContent = text; }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("timed out")), 300000)),
-      ]);
+      const result = await buildModels(vol, { ...opts, alone: need(v) < 2, helpers: need(v) - 1, signal: tileCtl.signal }, (p, text) => { if (run === cmp.run) tile.status.textContent = text; });
       if (run !== cmp.run) return;
       tile.result = result; tile.item = result.items[0];
       if (!tile.item.mesh) tile.status.textContent = tile.item.note || 'Nothing found with these settings';
@@ -1579,11 +1609,14 @@ function addCompare(variants) {
         cmpLook('L');
       }
     } catch (err) {
-      console.warn(err);
-      if (run !== cmp.run) return;
+      if (run !== cmp.run || (parentSig?.aborted && !timedOut)) return;
+      console.warn(timedOut ? new Error('timed out') : err);
       // most likely the browser ran short of memory with several builds going: try once more, by itself
       if (!v.solo) { v.solo = true; tile.status.textContent = 'Waiting to try again…'; cmp.queue.push(tile); cmp.done--; }
       else tile.status.textContent = 'Could not build this one';
+    } finally {
+      clearTimeout(timer);
+      parentSig?.removeEventListener('abort', onParentAbort);
     }
   };
   // cmp.busy: builds running; cmp.used: threads they hold; cmp.load: memory they are counted for
@@ -1610,6 +1643,8 @@ function addCompare(variants) {
 function openCompare() {
   const vol = app.volume;
   if (!vol || app.building || vol.stack.unit === 'HU') return;
+  cmp.abort?.abort();
+  cmp.abort = new AbortController();
   cmp.run++; cmp.others = null;
   Object.assign(cmp, { vol, cam: null, fit: 1, tiles: [], queue: [], busy: 0, used: 0, load: 0, done: 0 });
   $('#compare').hidden = false;
@@ -1794,7 +1829,7 @@ function showHelp() {
   <h4>3D &amp; models</h4><p>Rebuilds a series into a block you can slice in any of the three body planes, with a 3D view. “Locate” links the planes: click a spot in one and the others jump to it. “Slab” blends several millimeters together; the MIP setting makes contrast-filled blood vessels stand out.</p>
   <p>The <b>Colors</b> button (or the T key) hides and shows the colored tint on the slices, for when you want to see the scan itself.</p>
   <p><b>Create 3D models</b> finds bone, brain, skin and blood vessels automatically and turns each into a surface you can spin, make see-through, cut open, and save as STL or OBJ for printing or other 3D software. The parts are also tinted on the slices so you can check them.</p>
-  <p>On MRI the brain is found by growing an outline from the middle of the brain until it meets the dark skull, then telling fluid from brain inside it. If something looks wrong, open <b>Fine-tune the MRI brain</b> and pick what you see under “What looks wrong?” (parts missing, skull or face stuck on, neck hanging underneath, folds filled in…). Each choice says what it changes, and the sliders are there for finer control. While the panel is open the slices are tinted live, pink for brain and blue for fluid inside the outline, so you can adjust before building the model. Scans with slices several millimeters apart give a rougher model. The two halves of the brain are split along the gap between them, and the cerebellum and brain stem are kept smooth (they are not wrinkled like the rest); “Split the halves” and “Keep the cerebellum and brain stem smooth” adjust that. Not sure which settings are best? <b>Try many versions and compare</b> builds the brain two dozen different ways and shows them side by side; pick the one that looks right, and optionally keep it as your default for that kind of scan. “Try 12 more” adds versions with settings that have not been tried yet. If the study has the same kind of scan in other planes, <b>Still blurry? Combine scans</b> appears underneath: it merges them into one scan that is sharp from every side. Try the single scan first.</p>
+  <p>On MRI the brain is found by growing an outline from the middle of the brain until it meets the dark skull, then telling fluid from brain inside it. If something looks wrong, open <b>Fine-tune the MRI brain</b> and pick what you see under “What looks wrong?” (parts missing, skull or face stuck on, neck hanging underneath, folds filled in…). Each choice says what it changes, and the sliders are there for finer control. While the panel is open the slices are tinted live, pink for brain and blue for fluid inside the outline, so you can adjust before building the model. Scans with slices several millimeters apart give a rougher model. The two halves of the brain are split along the gap between them, and the cerebellum and brain stem are kept smooth (they are not wrinkled like the rest); “Split the halves” and “Keep the cerebellum and brain stem smooth” adjust that. Not sure which settings are best? <b>Try many versions and compare</b> builds the brain two dozen different ways and shows them side by side; pick the one that looks right, and optionally keep it as your default for that kind of scan. “Try 30 more” adds versions with settings that have not been tried yet. If the study has the same kind of scan in other planes, <b>Still blurry? Combine scans</b> appears underneath: it merges them into one scan that is sharp from every side. Try the single scan first.</p>
   <h4>Adding scans</h4><p>Put a folder of DICOM files inside the <code>viewscan</code> folder and reload, or use <b>Open folder…</b> / drag a folder onto the window. CT and MRI are supported. Files are read on this computer only; nothing is sent anywhere.</p>
   <p>A folder you open is remembered: this browser keeps its own copy, so it is still in the list next time. <b>Remove</b>, next to the project name, takes any project off the list; your own files are never touched. A folder you opened can simply be opened again, and a project from the <code>viewscan</code> folder comes back with “Bring back” at the bottom of the project list.</p>
   <p class="hint">Viewscan is for looking at your own scans. It is not a medical device and is not for diagnosis.</p></div></div>`;
@@ -1826,7 +1861,11 @@ function addLocalSource(sid, name, folder, files, summaries, saved) {
 function forgetLocal(sid) {
   app.sources.delete(sid);
   app.studies = app.studies.filter((st) => st.source !== sid);
-  for (const [key, stack] of app.stacks) if (key.startsWith(sid + '|')) { pool.cancel((t) => t.stack === stack.uid); app.stacks.delete(key); }
+  for (const [key, stack] of app.stacks) if (key.startsWith(sid + '|')) {
+    pool.cancel((t) => t.stack === stack.uid);
+    freeStackMeshes(stack);
+    app.stacks.delete(key);
+  }
   return removeFolder(sid).catch(() => {});
 }
 const sideStatus = (text) => { const el = $('#side-status'); el.textContent = text || ''; el.hidden = !text; };
@@ -1903,10 +1942,29 @@ async function entriesToFiles(items) {
   return out;
 }
 
+function setHideNames(on) {
+  app.hideNames = !!on;
+  store.set('hidenames', app.hideNames ? '1' : '');
+  const btn = $('#btn-hide-names');
+  if (btn) {
+    btn.classList.toggle('toggled', app.hideNames);
+    btn.setAttribute('aria-pressed', app.hideNames ? 'true' : 'false');
+  }
+  renderLibrary();
+  app.redrawAll();
+}
+
 // --------------------------------------------------------------- wiring ----
 function init() {
   buildViews(); buildToolbar(); initFix();
   for (const b of document.querySelectorAll('#mode-switch button')) b.onclick = () => setMode(b.dataset.mode);
+  app.hideNames = store.get('hidenames', '') === '1';
+  const hideBtn = $('#btn-hide-names');
+  if (hideBtn) {
+    hideBtn.classList.toggle('toggled', app.hideNames);
+    hideBtn.setAttribute('aria-pressed', app.hideNames ? 'true' : 'false');
+    hideBtn.onclick = () => setHideNames(!app.hideNames);
+  }
   $('#btn-details').onclick = showDetails;
   $('#btn-help').onclick = showHelp;
   $('#btn-open').onclick = () => $('#folder-input').click();

@@ -139,15 +139,29 @@ void main(){
 function compile(gl, type, src) {
   const s = gl.createShader(type);
   gl.shaderSource(s, src); gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('Shader: ' + gl.getShaderInfoLog(s));
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(s);
+    gl.deleteShader(s);
+    throw new Error('Shader: ' + log);
+  }
   return s;
 }
 function program(gl, vs, fs) {
   const p = gl.createProgram();
-  gl.attachShader(p, compile(gl, gl.VERTEX_SHADER, vs));
-  gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, fs));
+  const vsh = compile(gl, gl.VERTEX_SHADER, vs);
+  const fsh = compile(gl, gl.FRAGMENT_SHADER, fs);
+  gl.attachShader(p, vsh);
+  gl.attachShader(p, fsh);
   gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('Program: ' + gl.getProgramInfoLog(p));
+  gl.detachShader(p, vsh);
+  gl.detachShader(p, fsh);
+  gl.deleteShader(vsh);
+  gl.deleteShader(fsh);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(p);
+    gl.deleteProgram(p);
+    throw new Error('Program: ' + log);
+  }
   const u = {};
   const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
   for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(p, i).name.replace(/\[0\]$/, ''); u[name] = gl.getUniformLocation(p, name); }
@@ -191,7 +205,8 @@ export class GLRenderer {
   setVolume(vol) {
     if (this.vol === vol) return;
     const gl = this.gl;
-    if (this.volTex) gl.deleteTexture(this.volTex);
+    if (this.volTex) { gl.deleteTexture(this.volTex); this.volTex = null; }
+    if (!vol) { this.vol = null; this.w2i = null; return; }
     this.volTex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_3D, this.volTex);
@@ -208,7 +223,11 @@ export class GLRenderer {
   /** Segmentation overlay: { data: Uint8Array bitmask, dims:[x,y,z], w2i: Float32Array(16), version } or null. */
   setLabels(lab) {
     const gl = this.gl;
-    if (!lab) { this.lab = null; return; }
+    if (!lab) {
+      if (this.labTex) { gl.deleteTexture(this.labTex); this.labTex = null; }
+      this.lab = null; this.labVersion = null;
+      return;
+    }
     if (this.lab === lab && this.labVersion === lab.version) return;
     if (this.labTex) gl.deleteTexture(this.labTex);
     this.labTex = gl.createTexture();
@@ -224,7 +243,11 @@ export class GLRenderer {
   /** Marks made by hand (fixes.js): { data: Uint8Array, dims, version } on the volume's own grid, or null. */
   setFix(fix) {
     const gl = this.gl;
-    if (!fix) { this.fix = null; return; }
+    if (!fix) {
+      if (this.fixTex) { gl.deleteTexture(this.fixTex); this.fixTex = null; }
+      this.fix = null; this.fixVersion = null;
+      return;
+    }
     if (this.fix === fix && this.fixVersion === fix.version) return;
     gl.activeTexture(gl.TEXTURE2);
     if (this.fix !== fix || !this.fixTex) {
