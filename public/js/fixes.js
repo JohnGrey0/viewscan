@@ -97,7 +97,29 @@ export function slicesMarked(fix) {
 
 // ---- saving ----
 const fileId = (stack) => String(stack.id).replace(/[^\w.-]/g, '_').slice(-150);
-async function pipe(bytes, stream) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer()); }
+async function pipe(bytes, stream, maxBytes = Infinity) {
+  const reader = new Blob([bytes]).stream().pipeThrough(stream).getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Decompressed marks exceed expected size (${maxBytes} bytes)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const c of chunks) { out.set(c, o); o += c.length; }
+  return out;
+}
 function toBase64(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
 function fromBase64(s) { const b = atob(s), u8 = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u8[i] = b.charCodeAt(i); return u8; }
 
@@ -134,8 +156,11 @@ export async function loadFix(stack, vol) {
   if (!saved || !saved.gz || !Array.isArray(saved.dims)) return null;
   if (saved.dims[0] !== vol.nx || saved.dims[1] !== vol.ny || saved.dims[2] !== vol.nz) return null; // marks of another grid
   if (Array.isArray(saved.origin) && saved.origin.some((v, i) => Math.abs(v - vol.origin[i]) > 0.01)) return null; // made with wrap-around handled the other way
-  const data = await pipe(fromBase64(saved.gz), new DecompressionStream('gzip'));
-  if (data.length !== vol.nx * vol.ny * vol.nz) return null;
+  const expected = vol.nx * vol.ny * vol.nz;
+  let data;
+  try { data = await pipe(fromBase64(saved.gz), new DecompressionStream('gzip'), expected); }
+  catch { return null; }
+  if (data.length !== expected) return null;
   const fix = newFix(vol);
   fix.data = data;
   for (let i = 0; i < data.length; i++) if (data[i]) fix.count++;

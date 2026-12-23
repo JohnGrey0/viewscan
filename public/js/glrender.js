@@ -75,7 +75,7 @@ const FS_RAY = `#version 300 es
 ${VOL}
 in vec2 vUV; out vec4 o;
 uniform vec3 uCenter, uU, uV, uDir, uColor; uniform vec2 uSize;
-uniform float uRadius, uStep, uIso, uWC, uWW; uniform int uMode;
+uniform float uRadius, uStep, uIso, uWC, uWW; uniform int uMode, uInvert;
 void main(){
   vec2 px = (vUV - 0.5) * uSize;
   vec3 O = uCenter + px.x * uU + px.y * uV - uDir * uRadius;
@@ -91,6 +91,7 @@ void main(){
     float m = -1e9;
     for (int i = 0; i < 1600; i++) { if (t > t1) break; m = max(m, tri(io + id * t)); t += uStep; }
     float g = clamp((m - (uWC - 0.5 * uWW)) / max(uWW, 1e-6), 0.0, 1.0);
+    if (uInvert == 1) g = 1.0 - g;
     o = vec4(vec3(g), 1.0); return;
   }
   bool hit = false; float prev = t0;
@@ -169,7 +170,7 @@ function program(gl, vs, fs) {
 }
 
 export class GLRenderer {
-  constructor() {
+  constructor(onRestored = null) {
     this.canvas = document.createElement('canvas');
     this.canvas.width = 16; this.canvas.height = 16;
     const gl = this.canvas.getContext('webgl2', { antialias: true, depth: true, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
@@ -185,11 +186,16 @@ export class GLRenderer {
     // A graphics driver reset loses every texture, buffer and program. Forget them all, so
     // the next draw after the context comes back uploads the scan and the models again.
     const reset = () => {
-      this.vol = null; this.lab = null; this.fix = null; this.progs = {};
+      this.vol = null; this.lab = null; this.labVersion = null; this.fix = null; this.fixVersion = null; this.progs = {};
       this.volTex = null; this.labTex = null; this.fixTex = null; this.meshBuf = new WeakMap();
     };
     this.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); reset(); });
-    this.canvas.addEventListener('webglcontextrestored', () => { reset(); this.vao = gl.createVertexArray(); });
+    this.canvas.addEventListener('webglcontextrestored', () => {
+      reset();
+      this.vao = gl.createVertexArray();
+      this.maxTex = gl.getParameter(gl.MAX_3D_TEXTURE_SIZE);
+      onRestored?.();
+    });
   }
   prog(kind) {
     const key = kind + (this.volFloat ? 'F' : 'I');
@@ -345,6 +351,7 @@ export class GLRenderer {
     gl.uniform1f(u.uStep, Math.min(...this.vol.spacing) * (q < 1 ? 1.2 : 0.7));
     gl.uniform1f(u.uIso, opts.iso); gl.uniform1f(u.uWC, opts.wc); gl.uniform1f(u.uWW, opts.ww);
     gl.uniform1i(u.uMode, opts.mode === 'mip' ? 0 : 1);
+    gl.uniform1i(u.uInvert, opts.invert ? 1 : 0);
     gl.uniform3fv(u.uColor, opts.color || [0.93, 0.89, 0.8]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this.blit(ctx, rw, rh, w, h);

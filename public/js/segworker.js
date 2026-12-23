@@ -1608,6 +1608,6 @@ self.onmessage = (ev) => {
       self.postMessage({ type: 'partDone', item, mask }, transfer);
     }
   } catch (err) {
-    self.postMessage({ type: 'error', error: String(err && err.stack || err) });
+    self.postMessage({ type: 'error', id: m.id, error: String(err && err.stack || err) });
   }
 };

@@ -24,13 +24,28 @@ const ceilShift = (a, n) => (a + (1 << n) - 1) >> n;
 const floorLog2 = (v) => 31 - Math.clz32(v);
 const no = (what) => { throw new Error(`JPEG 2000: ${what} is not supported`); };
 
+const MAX_LAYERS = 1024;
+const MAX_PACKETS = 1 << 20;
+
 // ------------------------------------------------------------------ markers --
-function parseStyle(d, o, precincts) {
-  const levels = d[o], sizes = [];
-  for (let r = 0; r <= levels; r++) sizes.push(precincts ? [d[o + 5 + r] & 15, d[o + 5 + r] >> 4] : [15, 15]);
-  return { levels, xcb: (d[o + 1] & 15) + 2, ycb: (d[o + 2] & 15) + 2, style: d[o + 3], reversible: d[o + 4] === 1, sizes };
+function parseStyle(d, o, len, precincts) {
+  if (len < 5 || o + len > d.length) throw new Error('JPEG 2000: truncated coding style segment');
+  const levels = d[o];
+  if (levels > 32) throw new Error('JPEG 2000: invalid decomposition levels');
+  if (precincts && len < 6 + levels) throw new Error('JPEG 2000: truncated coding style segment');
+  const sizes = [];
+  for (let r = 0; r <= levels; r++) {
+    const ppx = precincts ? d[o + 5 + r] & 15 : 15;
+    const ppy = precincts ? d[o + 5 + r] >> 4 : 15;
+    if (r > 0 && (ppx === 0 || ppy === 0)) throw new Error('JPEG 2000: invalid precinct size');
+    sizes.push([ppx, ppy]);
+  }
+  const xcb = (d[o + 1] & 15) + 2, ycb = (d[o + 2] & 15) + 2;
+  if (xcb > 10 || ycb > 10 || xcb + ycb > 12) throw new Error('JPEG 2000: invalid code-block size');
+  return { levels, xcb, ycb, style: d[o + 3], reversible: d[o + 4] === 1, sizes };
 }
 function parseQuant(d, o, n) {
+  if (n < 1 || o + n > d.length) throw new Error('JPEG 2000: truncated quantization segment');
   const style = d[o] & 31, guard = d[o] >> 5, steps = [];
   if (style === 0) for (let i = 1; i < n; i++) steps.push({ exp: d[o + i] >> 3, mant: 0 });
   else for (let i = 1; i + 1 < n; i += 2) { const v = u16(d, o + i); steps.push({ exp: v >> 11, mant: v & 0x7ff }); }
@@ -38,24 +53,43 @@ function parseQuant(d, o, n) {
 }
 /** One marker segment of the main header or of a tile-part header. */
 function marker(cs, into, m, d, o, n) {
+  if (n < 0 || o + n > d.length) throw new Error('JPEG 2000: truncated marker segment');
   const wide = cs.siz && cs.siz.comps.length > 256 ? 2 : 1;
   switch (m) {
     case 0xff51: { // SIZ: image and tile sizes
+      if (n < 36) throw new Error('JPEG 2000: truncated SIZ marker');
+      const nc = u16(d, o + 34);
+      if (nc < 1 || nc > 4 || n < 36 + nc * 3) throw new Error('JPEG 2000: invalid SIZ marker');
       const comps = [];
-      for (let c = 0, p = o + 36; c < u16(d, o + 34); c++, p += 3) comps.push({ signed: !!(d[p] & 0x80), depth: (d[p] & 0x7f) + 1, dx: d[p + 1], dy: d[p + 2] });
-      cs.siz = { x1: u32(d, o + 2), y1: u32(d, o + 6), x0: u32(d, o + 10), y0: u32(d, o + 14), tw: u32(d, o + 18), th: u32(d, o + 22), tx0: u32(d, o + 26), ty0: u32(d, o + 30), comps };
+      for (let c = 0, p = o + 36; c < nc; c++, p += 3) {
+        const dx = d[p + 1], dy = d[p + 2];
+        if (dx === 0 || dy === 0) throw new Error('JPEG 2000: invalid component sampling');
+        comps.push({ signed: !!(d[p] & 0x80), depth: (d[p] & 0x7f) + 1, dx, dy });
+      }
+      const x1 = u32(d, o + 2), y1 = u32(d, o + 6), x0 = u32(d, o + 10), y0 = u32(d, o + 14);
+      const tw = u32(d, o + 18), th = u32(d, o + 22), tx0 = u32(d, o + 26), ty0 = u32(d, o + 30);
+      if (!(x1 > x0 && y1 > y0 && tw > 0 && th > 0 && x1 > tx0 && y1 > ty0)) throw new Error('JPEG 2000: invalid image or tile size');
+      cs.siz = { x1, y1, x0, y0, tw, th, tx0, ty0, comps };
       break;
     }
-    case 0xff52: // COD: coding style for all components
-      into.cod = { sop: !!(d[o] & 2), eph: !!(d[o] & 4), order: d[o + 1], layers: u16(d, o + 2), mct: d[o + 4], ...parseStyle(d, o + 5, d[o] & 1) };
+    case 0xff52: { // COD: coding style for all components
+      if (n < 10) throw new Error('JPEG 2000: truncated COD marker');
+      const layers = u16(d, o + 2);
+      if (layers < 1 || layers > MAX_LAYERS) throw new Error('JPEG 2000: invalid layer count');
+      into.cod = { sop: !!(d[o] & 2), eph: !!(d[o] & 4), order: d[o + 1], layers, mct: d[o + 4], ...parseStyle(d, o + 5, n - 5, d[o] & 1) };
       break;
+    }
     case 0xff53: { // COC: coding style of one component
+      if (n < wide + 6) throw new Error('JPEG 2000: truncated COC marker');
       const c = wide === 2 ? u16(d, o) : d[o];
-      into.coc[c] = parseStyle(d, o + wide + 1, d[o + wide] & 1);
+      into.coc[c] = parseStyle(d, o + wide + 1, n - wide - 1, d[o + wide] & 1);
       break;
     }
     case 0xff5c: into.qcd = parseQuant(d, o, n); break;
-    case 0xff5d: into.qcc[wide === 2 ? u16(d, o) : d[o]] = parseQuant(d, o + wide, n - wide); break;
+    case 0xff5d:
+      if (n < wide + 1) throw new Error('JPEG 2000: truncated QCC marker');
+      into.qcc[wide === 2 ? u16(d, o) : d[o]] = parseQuant(d, o + wide, n - wide);
+      break;
     case 0xff50: no('High-Throughput JPEG 2000 (HTJ2K)'); break;
     case 0xff5e: no('a region of interest (RGN)'); break;
     case 0xff5f: no('a progression order change (POC)'); break;
@@ -75,16 +109,23 @@ function parse(d) {
       p += len;
     }
   }
-  if (u16(d, p) !== 0xff4f) throw new Error('JPEG 2000: not a codestream');
+  if (p + 2 > d.length || u16(d, p) !== 0xff4f) throw new Error('JPEG 2000: not a codestream');
   p += 2;
   const cs = { siz: null, cod: null, coc: {}, qcd: null, qcc: {}, tiles: [] };
   while (p + 4 <= d.length) {
     const m = u16(d, p);
     if (m === 0xffd9) break; // EOC
     if (m === 0xff90) { // SOT: a tile-part
+      if (p + 12 > d.length) throw new Error('JPEG 2000: truncated tile-part header');
       const start = p, index = u16(d, p + 4), length = u32(d, p + 6);
       const tile = cs.tiles[index] || (cs.tiles[index] = { cod: null, coc: {}, qcd: null, qcc: {}, parts: [] });
-      for (p += 12; p + 4 <= d.length && u16(d, p) !== 0xff93; p += 2 + u16(d, p + 2)) marker(cs, tile, u16(d, p), d, p + 4, u16(d, p + 2) - 2);
+      for (p += 12; p + 4 <= d.length && u16(d, p) !== 0xff93;) {
+        const segLen = u16(d, p + 2);
+        if (segLen < 2 || p + 2 + segLen > d.length) throw new Error('JPEG 2000: truncated marker segment');
+        marker(cs, tile, u16(d, p), d, p + 4, segLen - 2);
+        p += 2 + segLen;
+      }
+      if (p + 2 > d.length || u16(d, p) !== 0xff93) throw new Error('JPEG 2000: missing start-of-data marker');
       p += 2; // SOD
       let end = length ? start + length : d.length;
       if (end > d.length) end = d.length;
@@ -93,6 +134,7 @@ function parse(d) {
       p = Math.max(end, p);
     } else {
       const n = u16(d, p + 2);
+      if (n < 2 || p + 2 + n > d.length) throw new Error('JPEG 2000: truncated marker segment');
       marker(cs, cs, m, d, p + 4, n - 2);
       p += 2 + n;
     }
@@ -136,7 +178,12 @@ class HeaderBits {
     this.ct--;
     return (this.cur >> this.ct) & 1;
   }
-  bits(n) { let v = 0; while (n-- > 0) v = (v << 1) | this.bit(); return v; }
+  bits(n) {
+    if (n < 0 || n > 30) throw new Error('JPEG 2000: invalid packet header');
+    let v = 0;
+    while (n-- > 0) v = (v << 1) | this.bit();
+    return v;
+  }
   align() { if (this.ff) this.pos++; this.ct = 0; this.ff = false; }
 }
 
@@ -145,11 +192,15 @@ const BANDS = [[{ type: 0, xo: 0, yo: 0 }], [{ type: 1, xo: 1, yo: 0 }, { type: 
 const GAIN = [0, 1, 1, 2];
 
 function layoutTile(cs, t) {
-  const s = cs.siz, tile = cs.tiles[t], across = Math.ceil((s.x1 - s.tx0) / s.tw);
+  const s = cs.siz, tile = cs.tiles[t];
+  const across = Math.ceil((s.x1 - s.tx0) / s.tw), down = Math.ceil((s.y1 - s.ty0) / s.th);
+  if (t < 0 || t >= across * down) throw new Error('JPEG 2000: invalid tile index');
   const p = t % across, q = (t / across) | 0;
   const tx0 = Math.max(s.tx0 + p * s.tw, s.x0), ty0 = Math.max(s.ty0 + q * s.th, s.y0);
   const tx1 = Math.min(s.tx0 + (p + 1) * s.tw, s.x1), ty1 = Math.min(s.ty0 + (q + 1) * s.th, s.y1);
   const cod = tile.cod || cs.cod;
+  if (cod.layers < 1 || cod.layers > MAX_LAYERS) throw new Error('JPEG 2000: invalid layer count');
+  let totalPackets = 0;
   const comps = s.comps.map((sc, c) => {
     const st = tile.coc[c] || tile.cod || cs.coc[c] || cs.cod, qn = tile.qcc[c] || tile.qcd || cs.qcc[c] || cs.qcd;
     const cx0 = Math.ceil(tx0 / sc.dx), cy0 = Math.ceil(ty0 / sc.dy), cx1 = Math.ceil(tx1 / sc.dx), cy1 = Math.ceil(ty1 / sc.dy);
@@ -159,6 +210,8 @@ function layoutTile(cs, t) {
       const x0 = ceilShift(cx0, dn), y0 = ceilShift(cy0, dn), x1 = ceilShift(cx1, dn), y1 = ceilShift(cy1, dn);
       const px0 = x0 >> ppx, py0 = y0 >> ppy;
       const npw = x1 > x0 ? ceilShift(x1, ppx) - px0 : 0, nph = y1 > y0 ? ceilShift(y1, ppy) - py0 : 0;
+      totalPackets += npw * nph * cod.layers;
+      if (totalPackets > MAX_PACKETS) throw new Error('JPEG 2000: too many packets');
       const nb = r === 0 ? NL : NL - r + 1; // how many times this band was split off
       const bands = BANDS[r === 0 ? 0 : 1].map((b, bi) => {
         const half = nb > 0 ? 1 << (nb - 1) : 0;
@@ -203,6 +256,10 @@ function layoutTile(cs, t) {
 
 /** Every packet of a tile in the order it is stored: [layer, resolution, component, precinct]. */
 function packetOrder(cod, comps) {
+  if (cod.layers < 1 || cod.layers > MAX_LAYERS) throw new Error('JPEG 2000: invalid layer count');
+  let total = 0;
+  for (const c of comps) for (const r of c.res) total += r.at.length * cod.layers;
+  if (total > MAX_PACKETS) throw new Error('JPEG 2000: too many packets');
   const out = [], L = cod.layers, maxR = Math.max(...comps.map((c) => c.res.length));
   const each = (r, c, fn) => { if (r < comps[c].res.length) for (let k = 0; k < comps[c].res[r].at.length; k++) fn(k); };
   if (cod.order === 0) { // layer, resolution, component, position
@@ -257,10 +314,15 @@ function readPackets(data, cod, comps) {
           }
           let n = 1;
           if (rd.bit()) { n = 2; if (rd.bit()) { n = 3 + rd.bits(2); if (n === 6) { n = 6 + rd.bits(5); if (n === 37) n = 37 + rd.bits(7); } } }
-          while (rd.bit()) cb.lblock++;
+          while (rd.bit()) {
+            cb.lblock++;
+            if (cb.lblock > 30) throw new Error('JPEG 2000: invalid packet header');
+          }
           while (n > 0) {
             const [room, fresh] = segmentRoom(cb.passes, comp.st.style), m = Math.min(n, room);
-            got.push({ cb, passes: m, fresh, len: rd.bits(cb.lblock + floorLog2(m)) });
+            const lenBits = cb.lblock + floorLog2(m);
+            if (lenBits > 30) throw new Error('JPEG 2000: invalid packet header');
+            got.push({ cb, passes: m, fresh, len: rd.bits(lenBits) });
             cb.passes += m; n -= m;
           }
         }
@@ -269,7 +331,8 @@ function readPackets(data, cod, comps) {
     rd.align();
     if (cod.eph && u16(data, rd.pos) === 0xff92) rd.pos += 2;
     for (const g of got) {
-      const bytes = data.subarray(rd.pos, Math.min(data.length, rd.pos + g.len));
+      if (g.len < 0 || rd.pos + g.len > data.length) throw new Error('JPEG 2000: invalid packet header');
+      const bytes = data.subarray(rd.pos, rd.pos + g.len);
       rd.pos += g.len;
       if (g.fresh || !g.cb.segs.length) g.cb.segs.push({ passes: g.passes, chunks: [bytes] });
       else { const sg = g.cb.segs[g.cb.segs.length - 1]; sg.passes += g.passes; sg.chunks.push(bytes); }
@@ -526,10 +589,13 @@ function synthesize(comp) {
  */
 export function decodeJpeg2000(bytes, expect) {
   const cs = parse(bytes), s = cs.siz, nc = s.comps.length, c0 = s.comps[0];
+  if (nc < 1 || nc > 4 || s.comps.some((c) => c.dx <= 0 || c.dy <= 0)) throw new Error('JPEG 2000: invalid SIZ marker');
   if (s.comps.some((c) => c.dx !== c0.dx || c.dy !== c0.dy)) no('components of different sizes');
   const ox = Math.ceil(s.x0 / c0.dx), oy = Math.ceil(s.y0 / c0.dy), width = Math.ceil(s.x1 / c0.dx) - ox, height = Math.ceil(s.y1 / c0.dy) - oy;
+  if (!(width > 0 && height > 0 && s.tw > 0 && s.th > 0)) throw new Error('JPEG 2000: invalid image or tile size');
   // `expect` (optional): the number of samples the caller wants; any other size is refused before allocating
   if (expect !== undefined && width * height * nc !== expect) throw new Error('JPEG 2000: the picture does not have the size the file says');
+  if (width * height * nc > (1 << 26)) throw new Error('JPEG 2000: image is too large');
   const depth = c0.depth, signed = c0.signed;
   const Out = depth <= 8 && !signed ? Uint8Array : depth <= 16 ? (signed ? Int16Array : Uint16Array) : signed ? Int32Array : Uint32Array;
   const data = new Out(width * height * nc);

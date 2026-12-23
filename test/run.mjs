@@ -10,11 +10,13 @@ import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readDicom, num } from '../public/js/dicom.js';
-import { summarize, organize } from '../public/js/series.js';
+import { summarize, organize, MAX_FRAMES } from '../public/js/series.js';
 import { decodeFrame, UnsupportedError } from '../public/js/pixels.js';
 import { decodeRle } from '../public/js/codecs/rle.js';
 import { decodeJpeg2000 } from '../public/js/codecs/jpeg2000.js';
 import { Volume } from '../public/js/volume.js';
+import { brainModel, brainAnswer } from '../public/js/segment.js';
+import { loadFix, fixStore } from '../public/js/fixes.js';
 
 const dir = process.argv[2] || process.env.VIEWSCAN_FIXTURES || path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 let failed = 0, passed = 0, skipped = 0;
@@ -179,6 +181,239 @@ if (has('emri_small.dcm')) {
     await fails('BitsStored === 0', bs0, /Invalid BitsStored/i);
   }
 
+  // Finding 1: NumberOfFrames cap (MAX_FRAMES = 16384) and frame index bounds
+  {
+    const mkFramesDcm = (nfStr) => Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'),
+      el(0x28, 2, 'US', us(1)), el(0x28, 8, 'IS', nfStr.length % 2 ? nfStr + ' ' : nfStr),
+      el(0x28, 0x10, 'US', us(2)), el(0x28, 0x11, 'US', us(2)),
+      el(0x28, 0x100, 'US', us(8)), el(0x7fe0, 0x10, 'OB', Buffer.alloc(8))]);
+    const t0 = performance.now();
+    const dsOver = await readDicom(new Uint8Array(mkFramesDcm('99999999')));
+    const dsZero = await readDicom(new Uint8Array(mkFramesDcm('0')));
+    const dsFrac = await readDicom(new Uint8Array(mkFramesDcm('2.5')));
+    const dsOk = await readDicom(new Uint8Array(mkFramesDcm('2')));
+    ok(MAX_FRAMES === 16384 && summarize(dsOver) === null && summarize(dsZero) === null && summarize(dsFrac) === null
+      && summarize(dsOk)?.frames.length === 2 && performance.now() - t0 < 500,
+      'summarize() rejects invalid/oversized NumberOfFrames without allocating');
+    await fails('NumberOfFrames > MAX_FRAMES in decodeFrame', mkFramesDcm('16385'), /Invalid number of frames/i);
+    await fails('NumberOfFrames === 0 in decodeFrame', mkFramesDcm('0'), /Invalid number of frames/i);
+    let oobNeg = '', oobHi = '';
+    try { await decodeFrame(dsOk, -1); } catch (e) { oobNeg = e.message; }
+    try { await decodeFrame(dsOk, 2); } catch (e) { oobHi = e.message; }
+    ok(/out of range/i.test(oobNeg) && /out of range/i.test(oobHi), 'decodeFrame() rejects out-of-range frame index');
+  }
+
+  // Finding 2: JPEG 2000 SIZ/COD/COC/layers/packets/header bounds
+  {
+    const soc = [0xff, 0x4f];
+    const mkSiz = ({ x0 = 0, y0 = 0, x1 = 8, y1 = 8, tw = 8, th = 8, nc = 1, dx = 1, dy = 1 } = {}) => {
+      const comps = [];
+      for (let i = 0; i < nc; i++) comps.push(7, dx, dy);
+      const len = 38 + nc * 3;
+      const u32b = (v) => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
+      return [0xff, 0x51, len >> 8, len & 255, 0, 0, ...u32b(x1), ...u32b(y1), ...u32b(x0), ...u32b(y0),
+        ...u32b(tw), ...u32b(th), 0, 0, 0, 0, 0, 0, 0, 0, nc >> 8, nc & 255, ...comps];
+    };
+    const mkCod = ({ flags = 0, order = 0, layers = 1, levels = 0, prec = [] } = {}) => {
+      const len = 12 + prec.length;
+      return [0xff, 0x52, len >> 8, len & 255, flags, order, layers >> 8, layers & 255, 0, levels, 2, 2, 0, 1, ...prec];
+    };
+    const qcd = [0xff, 0x5c, 0, 4, 0x40, 0x40];
+    const mkSot = (body) => {
+      const len = 14 + body.length;
+      return [0xff, 0x90, 0, 10, 0, 0, (len >>> 24) & 255, (len >>> 16) & 255, (len >>> 8) & 255, len & 255, 0, 1, 0xff, 0x93, ...body];
+    };
+    const j2kFails = (label, bytes, re) => {
+      const t0 = performance.now();
+      let msg = 'no error';
+      try { decodeJpeg2000(new Uint8Array(bytes)); } catch (e) { msg = e.message; }
+      ok(re.test(msg) && performance.now() - t0 < 500, `J2K ${label}: ${msg}`);
+    };
+    j2kFails('nc === 0', [...soc, ...mkSiz({ nc: 0 }), ...mkCod(), ...qcd], /invalid SIZ/i);
+    j2kFails('nc === 5', [...soc, ...mkSiz({ nc: 5 }), ...mkCod(), ...qcd], /invalid SIZ/i);
+    j2kFails('dx === 0', [...soc, ...mkSiz({ dx: 0 }), ...mkCod(), ...qcd], /component sampling/i);
+    j2kFails('tw === 0', [...soc, ...mkSiz({ tw: 0 }), ...mkCod(), ...qcd], /image or tile size/i);
+    j2kFails('width === 0', [...soc, ...mkSiz({ x0: 8, x1: 8 }), ...mkCod(), ...qcd], /image or tile size/i);
+    j2kFails('levels > 32', [...soc, ...mkSiz(), ...mkCod({ levels: 33 }), ...qcd], /decomposition levels/i);
+    j2kFails('r > 0 with ppx === 0', [...soc, ...mkSiz(), ...mkCod({ flags: 1, levels: 1, prec: [0x11, 0x10] }), ...qcd], /precinct size/i);
+    j2kFails('layers > 1024', [...soc, ...mkSiz(), ...mkCod({ layers: 2000 }), ...qcd], /layer count/i);
+    j2kFails('too many tile packets', [
+      ...soc, ...mkSiz({ x1: 1024, y1: 1024, tw: 1024, th: 1024 }),
+      ...mkCod({ flags: 1, layers: 10, levels: 0, prec: [0x11] }), ...qcd, ...mkSot([0x00]),
+    ], /too many packets/i);
+    // Packet header with >30 lblock increment bits (non-empty=1, incl=1, zero=1, passes=0(1 pass), then >30x '1' bits)
+    j2kFails('lblock / bits(n) overflow', [
+      ...soc, ...mkSiz(), ...mkCod(), ...qcd, ...mkSot([0xef, 0x7f, 0xef, 0x7f, 0xef, 0x7f]),
+    ], /invalid packet header/i);
+    // Packet header claiming body length larger than remaining tile data:
+    // bits: 1 (non-empty), 1 (incl at layer 0), 1 (zero=0), 0 (1 pass), 0 (lblock stays 3), 111 (len=7) -> 1110_0111 = 0xe7, only 1 byte total -> 0 bytes remain < 7!
+    j2kFails('packet body length past data.length', [
+      ...soc, ...mkSiz(), ...mkCod(), ...qcd, ...mkSot([0xe7]),
+    ], /invalid packet header/i);
+  }
+
+  // Finding 3: organize() preserves multi-echo sibling stacks in the same series, while still deduplicating re-exports
+  {
+    const mkFile = (uid, serUid, sop, z, te) => ({
+      file: sop,
+      info: { studyUID: uid, seriesUID: serUid, sop, modality: 'MR', seriesNumber: 5, seriesDesc: 'DualEcho' },
+      frames: [{ rows: 64, cols: 64, spp: 1, photo: 'MONOCHROME2', inst: z, frame: 0, ipp: [0, 0, z], iop: [1, 0, 0, 0, 1, 0], ps: [1, 1], te }],
+    });
+    const list = [];
+    for (let z = 0; z < 8; z++) {
+      list.push(mkFile('st1', 'serA', `a1_${z}`, z, 15));
+      list.push(mkFile('st1', 'serA', `a2_${z}`, z, 30));
+      // Re-export under a different seriesUID with same number/desc/positions/TEs
+      list.push(mkFile('st1', 'serB', `b1_${z}`, z, 15));
+      list.push(mkFile('st1', 'serB', `b2_${z}`, z, 30));
+    }
+    const studies = organize(list);
+    ok(studies.length === 1 && studies[0].series.length === 1 && studies[0].series[0].stacks.length === 2,
+      `organize() keeps both multi-echo sibling stacks and drops cross-series re-export (${studies[0]?.series.length} series, ${studies[0]?.series[0]?.stacks.length} stacks)`);
+  }
+
+  // Finding 5: 32-bit unsigned/signed grayscale, HighBit shift & validation, and RLE/JPEG-LL YBR_FULL
+  {
+    // 32-bit unsigned grayscale with value > 2^31 - 1
+    const pxU32 = Buffer.alloc(8);
+    pxU32.writeUInt32LE(0x80000001, 0);
+    pxU32.writeUInt32LE(0xfffffffe, 4);
+    const dcmU32 = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'),
+      el(0x28, 2, 'US', us(1)), el(0x28, 0x10, 'US', us(1)), el(0x28, 0x11, 'US', us(2)),
+      el(0x28, 0x100, 'US', us(32)), el(0x28, 0x101, 'US', us(32)), el(0x28, 0x102, 'US', us(31)), el(0x28, 0x103, 'US', us(0)),
+      el(0x7fe0, 0x10, 'OB', pxU32)]);
+    const frU32 = await decodeFrame(await readDicom(new Uint8Array(dcmU32)), 0);
+    ok(frU32.data instanceof Float32Array && frU32.data[0] > 2.1e9 && frU32.data[1] > 4.2e9 && frU32.min > 2.1e9,
+      `32-bit unsigned grayscale does not wrap negative (${frU32.data[0]}, ${frU32.data[1]})`);
+
+    // 32-bit signed grayscale
+    const pxS32 = Buffer.alloc(8);
+    pxS32.writeInt32LE(-2, 0);
+    pxS32.writeInt32LE(5, 4);
+    const dcmS32 = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'),
+      el(0x28, 2, 'US', us(1)), el(0x28, 0x10, 'US', us(1)), el(0x28, 0x11, 'US', us(2)),
+      el(0x28, 0x100, 'US', us(32)), el(0x28, 0x101, 'US', us(32)), el(0x28, 0x102, 'US', us(31)), el(0x28, 0x103, 'US', us(1)),
+      el(0x7fe0, 0x10, 'OB', pxS32)]);
+    const frS32 = await decodeFrame(await readDicom(new Uint8Array(dcmS32)), 0);
+    ok(frS32.data[0] === -2 && frS32.data[1] === 5 && frS32.min === -2 && frS32.max === 5,
+      `32-bit signed grayscale decodes negative values (${frS32.data[0]}..${frS32.data[1]})`);
+
+    // HighBit = 15 with BitsStored = 12 (MSB-aligned uncompressed & RLE)
+    const pxHb = Buffer.alloc(4);
+    pxHb.writeUInt16LE(0x1230, 0); // unsigned 0x123 = 291
+    pxHb.writeUInt16LE(0xfff0, 2); // signed -1, unsigned 4095
+    const dcmHbU = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'),
+      el(0x28, 2, 'US', us(1)), el(0x28, 0x10, 'US', us(1)), el(0x28, 0x11, 'US', us(2)),
+      el(0x28, 0x100, 'US', us(16)), el(0x28, 0x101, 'US', us(12)), el(0x28, 0x102, 'US', us(15)), el(0x28, 0x103, 'US', us(0)),
+      el(0x7fe0, 0x10, 'OB', pxHb)]);
+    const dcmHbS = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'),
+      el(0x28, 2, 'US', us(1)), el(0x28, 0x10, 'US', us(1)), el(0x28, 0x11, 'US', us(2)),
+      el(0x28, 0x100, 'US', us(16)), el(0x28, 0x101, 'US', us(12)), el(0x28, 0x102, 'US', us(15)), el(0x28, 0x103, 'US', us(1)),
+      el(0x7fe0, 0x10, 'OB', pxHb)]);
+    const frHbU = await decodeFrame(await readDicom(new Uint8Array(dcmHbU)), 0);
+    const frHbS = await decodeFrame(await readDicom(new Uint8Array(dcmHbS)), 0);
+    ok(frHbU.data[0] === 0x123 && frHbU.data[1] === 0xfff && frHbS.data[0] === 0x123 && frHbS.data[1] === -1,
+      `HighBit=15 BitsStored=12 right-shifts uncompressed samples (${frHbU.data[0]}, ${frHbS.data[1]})`);
+
+    // RLE 16-bit with HighBit=15, BitsStored=12 (MSB-aligned word 0x1230 -> high byte 0x12, low byte 0x30)
+    const rleHb = Buffer.alloc(68);
+    rleHb.writeUInt32LE(2, 0); rleHb.writeUInt32LE(64, 4); rleHb.writeUInt32LE(66, 8);
+    rleHb.set([0, 0x12, 0, 0x30], 64);
+    const dcmRleHb = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.5\0'),
+      el(0x28, 2, 'US', us(1)), el(0x28, 0x10, 'US', us(1)), el(0x28, 0x11, 'US', us(1)),
+      el(0x28, 0x100, 'US', us(16)), el(0x28, 0x101, 'US', us(12)), el(0x28, 0x102, 'US', us(15)), el(0x28, 0x103, 'US', us(0)),
+      el(0x7fe0, 0x10, 'OB', Buffer.concat([item(Buffer.alloc(0)), item(rleHb), seqEnd]), 0xffffffff)]);
+    const frRleHb = await decodeFrame(await readDicom(new Uint8Array(dcmRleHb)), 0);
+    ok(frRleHb.data[0] === 0x123, `HighBit=15 BitsStored=12 right-shifts RLE samples (${frRleHb.data[0]})`);
+
+    // Invalid HighBit rejected
+    const dcmBadHb = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'),
+      el(0x28, 2, 'US', us(1)), el(0x28, 0x10, 'US', us(1)), el(0x28, 0x11, 'US', us(1)),
+      el(0x28, 0x100, 'US', us(16)), el(0x28, 0x101, 'US', us(12)), el(0x28, 0x102, 'US', us(10)),
+      el(0x7fe0, 0x10, 'OB', Buffer.alloc(2))]);
+    await fails('HighBit < BitsStored - 1', dcmBadHb, /Invalid HighBit/i);
+
+    // RLE YBR_FULL color conversion (Y=76, Cb=85, Cr=255 -> ~RGB(254, 0, 0))
+    const rleYbr = Buffer.alloc(70);
+    rleYbr.writeUInt32LE(3, 0);
+    rleYbr.writeUInt32LE(64, 4); rleYbr.writeUInt32LE(66, 8); rleYbr.writeUInt32LE(68, 12);
+    rleYbr.set([0, 76, 0, 85, 0, 255], 64);
+    const dcmRleYbr = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.5\0'),
+      el(0x28, 2, 'US', us(3)), el(0x28, 4, 'CS', 'YBR_FULL'),
+      el(0x28, 0x10, 'US', us(1)), el(0x28, 0x11, 'US', us(1)), el(0x28, 0x100, 'US', us(8)),
+      el(0x7fe0, 0x10, 'OB', Buffer.concat([item(Buffer.alloc(0)), item(rleYbr), seqEnd]), 0xffffffff)]);
+    const frYbr = await decodeFrame(await readDicom(new Uint8Array(dcmRleYbr)), 0);
+    ok(frYbr.color && frYbr.data[0] > 245 && frYbr.data[1] < 10 && frYbr.data[2] < 10,
+      `RLE YBR_FULL converts to RGB (${frYbr.data[0]}, ${frYbr.data[1]}, ${frYbr.data[2]})`);
+  }
+
+  // Finding 7: segment.js deletes canceled entries from vol.ai / vol.aiStudy synchronously
+  {
+    const origWorker = globalThis.Worker;
+    const workers = [];
+    globalThis.Worker = class MockWorker {
+      constructor() { this.terminated = false; workers.push(this); }
+      postMessage(msg) {
+        this.msg = msg;
+        this.timer = setTimeout(() => {
+          if (this.terminated) return;
+          if (msg.merge) this.onmessage?.({ data: { type: 'done', result: { prob: new Uint8Array(4), used: 1 } } });
+          else this.onmessage?.({ data: { type: 'done', result: { labels: new Uint8Array(4), prob: new Uint8Array(4), c0: [0, 0, 0], axes: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], classes: 3, ms: 1 } } });
+        }, 15);
+      }
+      terminate() { this.terminated = true; clearTimeout(this.timer); }
+    };
+    try {
+      const mkVol = () => ({ nx: 2, ny: 2, nz: 1, data: new Int16Array(4), origin: [0, 0, 0], dx: [1, 0, 0], dy: [0, 1, 0], dz: [0, 0, 1] });
+      const volA = mkVol(), volB = mkVol(), volC = mkVol();
+      const ctl1 = new AbortController();
+      const p1 = brainModel(volA, 'partsBig', () => {}, [], ctl1.signal);
+      ctl1.abort();
+      const deletedSync = !volA.ai.has('partsBig');
+      const p2 = brainModel(volA, 'partsBig', () => {}, []);
+      const r1 = await p1.then(() => 'ok', (e) => e.name);
+      const r2 = await p2;
+      ok(deletedSync && r1 === 'AbortError' && r2 && r2.key === 'partsBig',
+        'brainModel() removes canceled entry synchronously and allows immediate retry');
+
+      const ctl2 = new AbortController();
+      const ps1 = brainAnswer(volB, 'partsBig', () => {}, [volC], ctl2.signal);
+      ctl2.abort();
+      const studyDeletedSync = !volB.aiStudy.has('partsBig');
+      const ps2 = brainAnswer(volB, 'partsBig', () => {}, [volC]);
+      const rs1 = await ps1.then(() => 'ok', (e) => e.name);
+      const rs2 = await ps2;
+      ok(studyDeletedSync && rs1 === 'AbortError' && rs2 && rs2.key === 'partsBig',
+        'brainAnswer() removes canceled study entry synchronously and allows immediate retry');
+    } finally {
+      globalThis.Worker = origWorker;
+    }
+  }
+
+  // Finding 12: fixes.js caps gzip decompression at vol.nx * vol.ny * vol.nz bytes
+  {
+    const origLSDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const origSrv = fixStore.server;
+    const map = new Map();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true, writable: true,
+      value: { getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, String(v)) },
+    });
+    fixStore.server = false;
+    try {
+      const bomb = zlib.gzipSync(Buffer.alloc(128 * 1024));
+      const payload = JSON.stringify({ v: 1, dims: [2, 2, 2], origin: [0, 0, 0], gz: bomb.toString('base64') });
+      map.set('viewscan.fix.bomb1', payload);
+      const vol = { nx: 2, ny: 2, nz: 2, origin: [0, 0, 0] };
+      const res = await loadFix({ id: 'bomb1' }, vol);
+      ok(res === null, 'loadFix() rejects gzip payload expanding beyond volume size');
+    } finally {
+      fixStore.server = origSrv;
+      if (origLSDesc) Object.defineProperty(globalThis, 'localStorage', origLSDesc);
+      else delete globalThis.localStorage;
+    }
+  }
+
   // Truncated JPEG 2000 packet header must terminate quickly (no infinite loop in TagTree)
   {
     const soc = [0xff, 0x4f];
@@ -223,6 +458,17 @@ if (has('emri_small.dcm')) {
     ]);
     fs.writeFileSync(path.join(sampleProj, 'tiny.dcm'), tinyDcm);
     fs.writeFileSync(path.join(sampleProj, 'empty.dcm'), Buffer.alloc(0));
+    // Oversized (>16 MB) fake DICOM header with no pixel tag (tests MAX_HEADER_BYTES cap)
+    const bigHdrPath = path.join(sampleProj, 'bighdr.dcm');
+    {
+      const fd = fs.openSync(bigHdrPath, 'w');
+      try {
+        const hdr = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'), el(0x08, 0x60, 'CS', 'MR'),
+          Buffer.from([0x08, 0x00, 0x99, 0x99, 0x55, 0x4e, 0, 0, 0, 0, 0x30, 0x01])]); // 20 MB UN tag
+        fs.writeSync(fd, hdr, 0, hdr.length, 0);
+        fs.ftruncateSync(fd, 20 * 1024 * 1024);
+      } finally { fs.closeSync(fd); }
+    }
     const port = 18900 + Math.floor(Math.random() * 900);
     const serverPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'server.js');
     const child = spawn(process.execPath, [serverPath], {
@@ -291,7 +537,15 @@ if (has('emri_small.dcm')) {
         && conc.every((r) => r.status === 200) && tmpLeft.length === 0,
         'PUT /api/fix validates origin/null, content-type, JSON shape, 4 MB cap, and atomic unique tmp');
 
-      // Wait briefly for initial index to finish and verify tiny.dcm was indexed without empty.dcm crashing it
+      // Finding 12: PUT /api/fix strips non-whitelisted fields before saving
+      const dirtyBody = JSON.stringify({ ...JSON.parse(validBody), injected: 'should-be-stripped', extraObj: { x: 1 } });
+      const fixDirty = await req('PUT', '/api/fix/s2', { Authorization: auth, Host: host, Origin: `http://${host}`, 'Content-Type': 'application/json' }, dirtyBody);
+      const fixClean = await req('GET', '/api/fix/s2', { Authorization: auth });
+      const cleanObj = JSON.parse(fixClean.body);
+      ok(fixDirty.status === 200 && cleanObj.injected === undefined && cleanObj.extraObj === undefined && cleanObj.gz === JSON.parse(validBody).gz,
+        'PUT /api/fix serializes only whitelisted fields');
+
+      // Wait briefly for initial index to finish and verify tiny.dcm was indexed without empty.dcm or 20 MB bighdr.dcm crashing it
       let lib = null;
       for (let i = 0; i < 30; i++) {
         lib = JSON.parse((await req('GET', '/api/library', { Authorization: auth })).body);
@@ -299,7 +553,14 @@ if (has('emri_small.dcm')) {
         await new Promise((r) => setTimeout(r, 100));
       }
       ok(lib && lib.status === 'ready' && lib.studies.length === 1 && lib.studies[0].project === 'SynthProj',
-        'server headerOf indexes small DICOM file cleanly and survives 0-byte .dcm');
+        'server headerOf indexes small DICOM file cleanly, survives 0-byte .dcm, and caps >16 MB headers');
+
+      // Finding 12: /api/file/:id uses Cache-Control: no-store when BASIC_AUTH is enabled
+      const fid = lib.studies[0].series[0].stacks[0].frames[0].file;
+      const fRes = await req('GET', `/api/file/${fid}`, { Authorization: auth });
+      const f304 = await req('GET', `/api/file/${fid}`, { Authorization: auth, 'If-None-Match': fRes.headers.etag });
+      ok(fRes.status === 200 && fRes.headers['cache-control'] === 'no-store' && f304.status === 304 && f304.headers['cache-control'] === 'no-store',
+        'GET /api/file/:id sets Cache-Control: no-store when BASIC_AUTH is enabled');
     } finally {
       child.kill();
       await new Promise((r) => child.once('exit', r));

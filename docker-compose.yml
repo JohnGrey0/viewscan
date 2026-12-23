@@ -5,12 +5,13 @@ services:
     restart: unless-stopped
     # node would be PID 1; an init makes `docker stop` quick.
     init: true
+    read_only: true
     security_opt:
       - "no-new-privileges:true"
     cap_drop:
       - ALL
     ports:
-      - "${VIEWSCAN_BIND:-0.0.0.0}:${VIEWSCAN_PORT:-8127}:8080"
+      - "${VIEWSCAN_BIND:-127.0.0.1}:${VIEWSCAN_PORT:-8127}:8080"
     environment:
       # Optional login, as "user:password". Scans are medical data: set this in a
       # .env file if anyone else can reach this machine.
@@ -18,8 +19,8 @@ services:
     volumes:
       # Every folder in here is a project in the app. Set VIEWSCAN_SCANS in a .env
       # file to a dedicated scans-only directory so the app's own source folder is
-      # never mounted into /scans. Falls back to "." only for local defaults; read-only.
-      - ${VIEWSCAN_SCANS:-.}:/scans:ro
+      # never mounted into /scans; read-only.
+      - ${VIEWSCAN_SCANS:?Set VIEWSCAN_SCANS to your scans folder}:/scans:ro
       # Header index, so restarts do not re-read every file.
       - viewscan-cache:/cache
     healthcheck:

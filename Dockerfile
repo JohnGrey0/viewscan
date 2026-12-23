@@ -1,4 +1,4 @@
-FROM node:22-alpine
+FROM node:22.14-alpine
 
 WORKDIR /app
 # No dependencies: the server and the page are plain files.

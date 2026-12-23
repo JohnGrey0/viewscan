@@ -5,7 +5,7 @@
 // the values fit, otherwise a Float32Array. Color frames come back as RGBA.
 
 import { TS, num, str } from './dicom.js';
-import { frameInfo } from './series.js';
+import { frameInfo, MAX_FRAMES } from './series.js';
 import { decodeJpegLossless } from './codecs/jpegll.js';
 import { decodeRle } from './codecs/rle.js';
 import { decodeJpeg2000 } from './codecs/jpeg2000.js';
@@ -85,21 +85,28 @@ export async function decodeFrame(ds, f = 0, opts = {}) {
   const bitsAlloc = num(ds, '00280100', 16);
   const rawBitsStored = num(ds, '00280101', bitsAlloc);
   const bitsStored = Math.min(Math.floor(rawBitsStored), bitsAlloc);
+  const rawHighBit = ds['00280102'] === undefined ? bitsStored - 1 : num(ds, '00280102', NaN);
   const signed = num(ds, '00280103', 0) === 1;
   const photo = str(ds, '00280004', 'MONOCHROME2');
   const planar = num(ds, '00280006', 0) === 1;
-  const nFrames = Math.max(1, num(ds, '00280008', 1));
+  const nFrames = ds['00280008'] === undefined ? 1 : num(ds, '00280008', NaN);
   const ts = ds._ts;
   const npx = rows * cols;
+
+  if (!(rows > 0 && cols > 0)) throw new Error('The file does not say how big the image is');
+  if (!Number.isInteger(nFrames) || nFrames < 1 || nFrames > MAX_FRAMES) throw new Error(`Invalid number of frames (${nFrames})`);
+  if (!Number.isInteger(f) || f < 0 || f >= nFrames) throw new Error(`Frame index out of range (${f})`);
   const fi = frameInfo(ds, f);
   const base = { rows, cols, ipp: fi.ipp, iop: fi.iop, ps: fi.ps, thick: fi.thick };
 
-  if (!(rows > 0 && cols > 0)) throw new Error('The file does not say how big the image is');
   // Buffers are sized from these numbers before any pixel is read: a damaged or hostile
   // header must not make a tiny file ask for gigabytes (the largest real images are ~25M pixels).
   if (npx * spp > MAX_SAMPLES) throw new UnsupportedError(`The image is too large (${cols} x ${rows})`);
   if (bitsAlloc !== 8 && bitsAlloc !== 16 && bitsAlloc !== 32) throw new UnsupportedError(`${bitsAlloc}-bit pixels are not supported`);
   if (!(bitsStored >= 1 && bitsStored <= bitsAlloc)) throw new Error(`Invalid BitsStored (${rawBitsStored})`);
+  if (!Number.isInteger(rawHighBit) || rawHighBit < bitsStored - 1 || rawHighBit >= bitsAlloc) throw new Error(`Invalid HighBit (${rawHighBit})`);
+  const highBit = rawHighBit;
+  const lowShift = (!px.encapsulated || ts === TS.RLE) ? (highBit + 1 - bitsStored) : 0;
   const bps = bitsAlloc / 8;
 
   let raw;         // interleaved samples
@@ -146,10 +153,13 @@ export async function decodeFrame(ds, f = 0, opts = {}) {
   if (rgba) return { ...base, color: true, data: new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.length) };
   if (spp >= 3) {
     const out = new Uint8ClampedArray(npx * 4);
+    const mask = bitsStored < 32 ? ((1 << bitsStored) - 1) >>> 0 : 0xffffffff;
     const shift = Math.max(0, bitsStored - 8);
-    const ybr = photo.startsWith('YBR_FULL') && !px.encapsulated;
+    const ybr = photo.startsWith('YBR_FULL') && (!px.encapsulated || ts === TS.RLE || ts === TS.JPEG_LOSSLESS || ts === TS.JPEG_LOSSLESS_SV1);
     for (let i = 0, o = 0; i < npx; i++, o += 4) {
-      let a = raw[i * spp] >> shift, b = raw[i * spp + 1] >> shift, c = raw[i * spp + 2] >> shift;
+      let a = ((raw[i * spp] >>> lowShift) & mask) >>> shift;
+      let b = ((raw[i * spp + 1] >>> lowShift) & mask) >>> shift;
+      let c = ((raw[i * spp + 2] >>> lowShift) & mask) >>> shift;
       if (ybr) {
         const y = a, cb = b - 128, cr = c - 128;
         a = y + 1.402 * cr; b = y - 0.344136 * cb - 0.714136 * cr; c = y + 1.772 * cb;
@@ -162,22 +172,41 @@ export async function decodeFrame(ds, f = 0, opts = {}) {
   // ---- grayscale: stored value -> modality value ----
   const n = npx;
   const slope = fi.slope, intercept = fi.intercept;
-  const shiftBits = 32 - bitsStored;
-  const needMask = !rawSigned && bitsStored < 32 && !(raw instanceof Int16Array) ;
-  let lo = Infinity, hi = -Infinity;
-  const stored = new Int32Array(n);
-  if (needMask) {
-    if (signed) for (let i = 0; i < n; i++) { const v = (raw[i] << shiftBits) >> shiftBits; stored[i] = v; if (v < lo) lo = v; if (v > hi) hi = v; }
-    else for (let i = 0; i < n; i++) { const v = (raw[i] << shiftBits) >>> shiftBits; stored[i] = v; if (v < lo) lo = v; if (v > hi) hi = v; }
+  let data, min, max;
+  if (bitsAlloc === 32 && bitsStored === 32 && !rawSigned && !signed) {
+    let lo = Infinity, hi = -Infinity;
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const v = raw[i] >>> 0;
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+      out[i] = v * slope + intercept;
+    }
+    const a = lo * slope + intercept, b = hi * slope + intercept;
+    min = Math.min(a, b); max = Math.max(a, b);
+    const asInt = !opts.float && Number.isInteger(slope) && Number.isInteger(intercept) && min >= -32768 && max <= 32767;
+    if (asInt) { data = new Int16Array(n); data.set(out); }
+    else data = out;
   } else {
-    for (let i = 0; i < n; i++) { const v = raw[i]; stored[i] = v; if (v < lo) lo = v; if (v > hi) hi = v; }
+    const src = (bitsAlloc === 32 && bitsStored === 32 && !rawSigned && signed && raw instanceof Uint32Array)
+      ? new Int32Array(raw.buffer, raw.byteOffset, raw.length) : raw;
+    const shiftBits = 32 - bitsStored;
+    const needMask = !rawSigned && (bitsStored < 32 || lowShift > 0) && !(src instanceof Int16Array) && !(src instanceof Int32Array);
+    let lo = Infinity, hi = -Infinity;
+    const stored = new Int32Array(n);
+    if (needMask) {
+      if (signed) for (let i = 0; i < n; i++) { const v = ((src[i] >>> lowShift) << shiftBits) >> shiftBits; stored[i] = v; if (v < lo) lo = v; if (v > hi) hi = v; }
+      else for (let i = 0; i < n; i++) { const v = ((src[i] >>> lowShift) << shiftBits) >>> shiftBits; stored[i] = v; if (v < lo) lo = v; if (v > hi) hi = v; }
+    } else {
+      for (let i = 0; i < n; i++) { const v = src[i]; stored[i] = v; if (v < lo) lo = v; if (v > hi) hi = v; }
+    }
+    const a = lo * slope + intercept, b = hi * slope + intercept;
+    min = Math.min(a, b); max = Math.max(a, b);
+    const asInt = !opts.float && Number.isInteger(slope) && Number.isInteger(intercept) && min >= -32768 && max <= 32767;
+    data = asInt ? new Int16Array(n) : new Float32Array(n);
+    if (slope === 1 && intercept === 0) data.set(stored);
+    else for (let i = 0; i < n; i++) data[i] = stored[i] * slope + intercept;
   }
-  const a = lo * slope + intercept, b = hi * slope + intercept;
-  const min = Math.min(a, b), max = Math.max(a, b);
-  const asInt = !opts.float && Number.isInteger(slope) && Number.isInteger(intercept) && min >= -32768 && max <= 32767;
-  const data = asInt ? new Int16Array(n) : new Float32Array(n);
-  if (slope === 1 && intercept === 0) data.set(stored);
-  else for (let i = 0; i < n; i++) data[i] = stored[i] * slope + intercept;
 
   const modality = str(ds, '00080060');
   const rtype = str(ds, '00281054');

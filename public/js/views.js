@@ -636,7 +636,7 @@ export class View3D extends ViewBase {
     } else {
       const d = vol.stack.display;
       app.gl.setVolume(vol);
-      app.gl.drawRaycast(ctx, this.w, this.h, this.cam, { mode: r3.mode, iso: r3.iso, wc: d.wc, ww: d.ww, color: r3.color, quality: this.quality });
+      app.gl.drawRaycast(ctx, this.w, this.h, this.cam, { mode: r3.mode, iso: r3.iso, wc: d.wc, ww: d.ww, invert: d.invert, color: r3.color, quality: this.quality });
       this.ov.bl.textContent = r3.mode === 'mip' ? 'Maximum intensity' : `Surface at ${fmt(r3.iso, 0)} ${vol.stack.unit}`;
     }
     this.drawGizmo();

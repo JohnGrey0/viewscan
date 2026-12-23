@@ -45,6 +45,8 @@ export function frameInfo(ds, f) {
 
 const r4 = (v) => Math.round(v * 1e4) / 1e4;
 
+export const MAX_FRAMES = 16384;
+
 /**
  * Summarize one parsed file: series-level `info` plus one compact entry per frame.
  * Returns null when the file has no displayable pixel data.
@@ -52,7 +54,8 @@ const r4 = (v) => Math.round(v * 1e4) / 1e4;
 export function summarize(ds) {
   const rows = num(ds, '00280010'), cols = num(ds, '00280011');
   if (!ds._pixel || !rows || !cols) return null;
-  const nFrames = Math.max(1, num(ds, '00280008', 1));
+  const nFrames = ds['00280008'] === undefined ? 1 : num(ds, '00280008', NaN);
+  if (!Number.isInteger(nFrames) || nFrames < 1 || nFrames > MAX_FRAMES) return null;
   const info = {
     studyUID: str(ds, '0020000d') || 'unknown-study',
     seriesUID: str(ds, '0020000e') || 'unknown-series',
@@ -360,13 +363,15 @@ export function organize(files) {
     // slice positions under a different UID, e.g. a 3D Slicer export next to the originals).
     const sigs = new Set();
     for (const se of study.series) {
+      const seriesSigs = [];
       se.stacks = se.stacks.filter((s) => {
         if (!s.first) return true;
-        const sig = [se.number, se.desc, s.n, s.rows, s.cols, s.first.map((v) => v.toFixed(1))].join('|');
+        const sig = [se.number, se.desc, s.label, s.n, s.rows, s.cols, s.first.map((v) => v.toFixed(1))].join('|');
         if (sigs.has(sig)) return false;
-        sigs.add(sig);
+        seriesSigs.push(sig);
         return true;
       });
+      for (const sig of seriesSigs) sigs.add(sig);
     }
     study.series = study.series.filter((se) => se.stacks.length);
     study.modalities = [...new Set(study.series.map((s) => s.modality))];

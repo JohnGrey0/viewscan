@@ -41,6 +41,7 @@ const SKIP_EXT = new Set(('.exe .dll .ocx .bat .cmd .txt .xml .htm .html .js .cs
   '.pdf .ini .inf .db .sql .gz .zip .7z .md .log .idx .blo .emd .fix .sif .bag .manifest .htc .site .base .ark .aar .dpf .dps .dpp .cls ' +
   '.tls .dct .mcwebhelp .mclog .flmsp .storagereg .lnk .stl .obj .glb .nii .mjs .cjs .map .svg .woff .woff2 .ttf .csv').split(' '));
 const HEAD_BYTES = 65536;
+const MAX_HEADER_BYTES = 16 * 1024 * 1024;
 
 function scanRoots() {
   const roots = [];
@@ -112,9 +113,10 @@ async function headerOf(file, size) {
     // Header longer than the head we read (enhanced multi-frame files can carry megabytes of
     // per-frame data): read 16 times more each round instead of the whole file at once,
     // since the rest is pixel data that can run to gigabytes.
-    for (let have = firstRead; ds._truncated && size > have;) {
+    const limit = Math.min(size, MAX_HEADER_BYTES);
+    for (let have = firstRead; ds._truncated && limit > have;) {
       if (firstRead < len) break; // short read on initial head: file shrank while reading
-      have = Math.min(size, have * 16);
+      have = Math.min(limit, have * 16);
       const more = Buffer.allocUnsafe(have);
       const { bytesRead } = await fh.read(more, 0, have, 0);
       ds = await readDicom(new Uint8Array(more.buffer, more.byteOffset, bytesRead), { stopAtPixel: true, partial: bytesRead < size });
@@ -243,6 +245,17 @@ function validFixMarks(marks) {
   return true;
 }
 
+function cleanFixMarks(marks) {
+  const out = {};
+  if (marks.v !== undefined) out.v = marks.v;
+  out.dims = [...marks.dims];
+  for (const k of ['origin', 'dx', 'dy', 'dz']) if (marks[k] !== undefined) out[k] = [...marks[k]];
+  if (marks.marks !== undefined) out.marks = marks.marks;
+  if (typeof marks.saved === 'string' && /^\d{4}-\d{2}-\d{2}T[\d:.+-Z]{5,30}$/.test(marks.saved)) out.saved = marks.saved;
+  out.gz = marks.gz;
+  return out;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     let url, p;
@@ -298,8 +311,9 @@ const server = http.createServer(async (req, res) => {
       let marks;
       try { marks = JSON.parse(body.toString('utf8')); } catch { return send(res, 400, 'Invalid JSON'); }
       if (!validFixMarks(marks)) return send(res, 400, 'Not a set of marks');
+      const clean = JSON.stringify(cleanFixMarks(marks));
       await fsp.mkdir(FIX_DIR, { recursive: true });
-      await writeFileAtomic(file, body);
+      await writeFileAtomic(file, clean);
       return send(res, 200, 'saved', { 'Content-Type': 'text/plain' });
     }
 
@@ -307,8 +321,9 @@ const server = http.createServer(async (req, res) => {
       const f = state.files.get(p.slice(10));
       if (!f) return send(res, 404, 'Unknown file');
       const etag = `"${f.size}-${Math.round(f.mtime)}"`;
-      if (req.headers['if-none-match'] === etag) return send(res, 304, null, { ETag: etag, 'Cache-Control': 'private, max-age=86400' });
-      res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/dicom', 'Content-Length': f.size, ETag: etag, 'Cache-Control': 'private, max-age=86400' });
+      const cc = BASIC_AUTH_HASH ? 'no-store' : 'private, max-age=86400';
+      if (req.headers['if-none-match'] === etag) return send(res, 304, null, { ETag: etag, 'Cache-Control': cc });
+      res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/dicom', 'Content-Length': f.size, ETag: etag, 'Cache-Control': cc });
       if (req.method === 'HEAD') return res.end();
       return fs.createReadStream(f.path).on('error', () => res.destroy()).pipe(res);
     }

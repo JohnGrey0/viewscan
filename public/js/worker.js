@@ -5,6 +5,7 @@ import { summarize } from './series.js';
 import { decodeFrame } from './pixels.js';
 
 const HEAD = 262144;
+const MAX_HEADER_BYTES = 16 * 1024 * 1024;
 
 async function bytesOf(src, headOnly) {
   if (src.file) {
@@ -27,9 +28,10 @@ self.onmessage = async (ev) => {
       let ds = await readDicom(bytes, { stopAtPixel: true, partial: true });
       // header longer than the head: read 16 times more each round, not the whole file
       // (the rest is pixel data, which can run to gigabytes in a multi-frame file)
-      while (ds._truncated && src.file.size > bytes.length) {
+      const limit = Math.min(src.file.size, MAX_HEADER_BYTES);
+      while (ds._truncated && limit > bytes.length) {
         const had = bytes.length;
-        bytes = new Uint8Array(await src.file.slice(0, Math.min(src.file.size, Math.max(HEAD, had * 16))).arrayBuffer());
+        bytes = new Uint8Array(await src.file.slice(0, Math.min(limit, Math.max(HEAD, had * 16))).arrayBuffer());
         if (bytes.length <= had) break; // the file did not get longer to read (changed meanwhile)
         ds = await readDicom(bytes, { stopAtPixel: true, partial: bytes.length < src.file.size });
       }

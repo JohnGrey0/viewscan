@@ -73,6 +73,7 @@ function joinJob(entry, signal) {
       entry.waiters--;
       if (entry.waiters <= 0 && !entry.settled) {
         entry.canceled = true;
+        entry.onCancel?.();
         entry.cancel?.();
       }
       reject(abortErr());
@@ -100,9 +101,11 @@ export function brainModel(vol, key, onProgress = () => {}, others = [], signal 
   const kept = vol.ai || (vol.ai = new Map()), model = key;
   const plain = (v) => ({ nx: v.nx, ny: v.ny, nz: v.nz, data: v.data, origin: v.origin, dx: v.dx, dy: v.dy, dz: v.dz });
   if (others.length) key = model + '+study'; // a study model with the other series: kept apart from its answer for this series alone
-  if (!kept.has(key)) {
+  const existing = kept.get(key);
+  if (!existing || existing.canceled) {
     const turn = aiLine;
-    const entry = { waiters: 0, canceled: false, settled: false, cancel: null, report: onProgress, job: null };
+    const entry = { waiters: 0, canceled: false, settled: false, cancel: null, onCancel: null, report: onProgress, job: null };
+    entry.onCancel = () => { if (kept.get(key) === entry) kept.delete(key); };
     entry.job = turn.then(() => new Promise((resolve, reject) => {
       if (entry.canceled) { entry.settled = true; return reject(abortErr()); }
       const w = new Worker(new URL('./aiworker.js', import.meta.url), { type: 'module' });
@@ -146,10 +149,12 @@ export function brainAnswer(vol, key, onProgress = () => {}, others = [], signal
   if (!others.length) return brainModel(vol, key, onProgress, [], signal);
   if (OWN[key] && OWN[key].inputs > 1) return brainModel(vol, key, onProgress, others, signal); // a study model takes the series in itself
   const kept = vol.aiStudy || (vol.aiStudy = new Map());
-  if (!kept.has(key)) {
+  const existing = kept.get(key);
+  if (!existing || existing.canceled) {
     const n = others.length + 1, geo = (v) => ({ nx: v.nx, ny: v.ny, nz: v.nz, origin: v.origin, dx: v.dx, dy: v.dy, dz: v.dz });
     const ctl = new AbortController();
-    const entry = { waiters: 0, canceled: false, settled: false, cancel: () => ctl.abort(), report: onProgress, job: null };
+    const entry = { waiters: 0, canceled: false, settled: false, cancel: () => ctl.abort(), onCancel: null, report: onProgress, job: null };
+    entry.onCancel = () => { if (kept.get(key) === entry) kept.delete(key); };
     entry.job = (async () => {
       const base = await brainModel(vol, key, (p, text) => entry.report && entry.report(p / n, text), [], ctl.signal);
       if (ctl.signal.aborted) throw abortErr();

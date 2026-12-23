@@ -369,7 +369,7 @@ function openDefault() {
   // start in "3D & models" whenever the series can be rebuilt as a volume
   if (best.st.volume && app.mode === '2d') {
     try {
-      app.gl = app.gl || new GLRenderer();
+      app.gl = app.gl || new GLRenderer(() => { app.redrawAll(); drawCompare(); });
       stopCine();
       app.mode = '3d';
       applyMode();
@@ -428,13 +428,16 @@ function setMode(mode) {
       if (!best) return toast('This scan has no series that can be rebuilt in 3D.');
       target = getStack(best.study, best.series, best.st);
     }
-    try { app.gl = app.gl || new GLRenderer(); } catch (err) { return toast(err.message); }
+    try { app.gl = app.gl || new GLRenderer(() => { app.redrawAll(); drawCompare(); }); } catch (err) { return toast(err.message); }
     stopCine();
     app.mode = '3d';
     applyMode();
     open3D(target);
   } else {
     stopCine();
+    abortPreview();
+    preview.want = false;
+    pvStatus('');
     app.mode = '2d';
     const stack = app.volume?.stack;
     app.volume = null;
@@ -454,6 +457,12 @@ function applyMode() {
 
 async function open3D(stack) {
   const token = (app.open3dToken = {});
+  abortPreview();
+  preview.want = false;
+  pvStatus('');
+  app.volume = null;
+  if (app.gl) { app.gl.setVolume(null); app.gl.setLabels(null); app.gl.setFix(null); }
+  renderModels();
   for (const v of app.views) { v.setVolume?.(null); v.setMsg(''); }
   const first = app.views[0];
   const upd = () => first.setMsg(`Loading ${stack.title}… ${stack.loaded} / ${stack.n}`);
@@ -1100,13 +1109,56 @@ function initMr() {
 // One worker stays alive, holding the scan on a coarse grid; every change on the
 // panel asks it where the brain is now, and the answer is tinted on the slices
 // (pink = brain, blue = fluid inside the outline). No 3D model is built.
-const preview = { worker: null, volId: '', busy: false, want: false, seq: 0, vol: null };
+const preview = { worker: null, volId: '', busy: false, want: false, seq: 0, vol: null, abort: null };
 const pvStatus = (text) => { for (const id of ['#m-status', '#a-status']) $(id).textContent = text; };
 const previewOn = () => app.mode === '3d' && !!app.volume && app.volume.stack.unit !== 'HU'
   && (chosenModel() === 'classic' ? $('#mr-more').open && $('#m-live').checked : $('#ai-more').open && $('#a-live').checked);
+function abortPreview() {
+  if (preview.abort) { preview.abort.abort(); preview.abort = null; }
+  preview.seq++;
+  preview.busy = false;
+}
+function ensurePreviewWorker() {
+  if (preview.worker) return;
+  preview.worker = newSegWorker();
+  preview.worker.onmessage = (ev) => {
+    const m = ev.data;
+    if (m.id !== undefined && m.id !== preview.seq) return;
+    preview.busy = false;
+    if (m.type === 'preview') {
+      if (previewOn() && !app.building && app.volume === preview.vol) {
+        const st = app.volume.stack;
+        st.preview = { labels: labelVolume(m.labels, m.dims, m.grid) };
+        st.mrUsed = m.used || st.mrUsed;
+        showMr(readMrRaw());
+        pvStatus(m.used ? `Brain: about ${Math.round(m.ml / 10) * 10} mL${m.used.model && preview.series > 1 ? `, from ${preview.series} series of this study` : ''}${m.note ? '. ' + m.note : ''}` : m.note);
+        app.previewCount = (app.previewCount || 0) + 1;
+        app.redrawAll();
+      }
+    } else if (m.type === 'error') {
+      console.warn(m.error);
+      if (previewOn() && !app.building && app.volume === preview.vol) {
+        pvStatus('The preview could not be worked out for this series.');
+      }
+      preview.worker?.terminate(); preview.worker = null; preview.volId = '';
+    }
+    pumpPreview();
+  };
+  preview.worker.onerror = (e) => {
+    console.warn(e.message || 'The preview worker stopped unexpectedly.');
+    preview.busy = false;
+    preview.worker?.terminate(); preview.worker = null; preview.volId = '';
+    if (previewOn() && !app.building && app.volume === preview.vol) {
+      pvStatus('The preview could not be worked out for this series.');
+    }
+    pumpPreview();
+  };
+}
 function requestPreview() {
   const stack = app.volume?.stack;
   if (!previewOn()) {
+    abortPreview();
+    preview.want = false;
     if (stack && stack.preview) { stack.preview = null; app.redrawAll(); }
     pvStatus('');
     return;
@@ -1118,42 +1170,49 @@ function pumpPreview() {
   if (preview.busy || !preview.want || !previewOn() || app.building) return;
   preview.want = false;
   const vol = app.volume, stack = vol.stack;
-  if (!preview.worker) {
-    preview.worker = newSegWorker();
-    preview.worker.onmessage = (ev) => {
-      const m = ev.data;
-      preview.busy = false;
-      if (m.type === 'preview' && app.volume === preview.vol) {
-        const st = app.volume.stack;
-        st.preview = { labels: labelVolume(m.labels, m.dims, m.grid) };
-        st.mrUsed = m.used || st.mrUsed;
-        showMr(readMrRaw());
-        pvStatus(m.used ? `Brain: about ${Math.round(m.ml / 10) * 10} mL${m.used.model && preview.series > 1 ? `, from ${preview.series} series of this study` : ''}${m.note ? '. ' + m.note : ''}` : m.note);
-        app.previewCount = (app.previewCount || 0) + 1;
-        app.redrawAll();
-      } else if (m.type === 'error') {
-        console.warn(m.error);
-        pvStatus('The preview could not be worked out for this series.');
-        preview.worker.terminate(); preview.worker = null; preview.volId = '';
-      }
-      pumpPreview();
-    };
-  }
+  ensurePreviewWorker();
   const mr = readMr();
   preview.busy = true;
+  preview.vol = vol;
+  const seq = ++preview.seq;
   // an AI model answers first (once per scan; the answer is kept), then its result is laid on the slices
   if (mr.model !== 'classic') {
+    const ctl = new AbortController();
+    preview.abort = ctl;
     pvStatus('Running the brain model on the graphics card…');
-    const say = (text) => { if (app.volume === vol) pvStatus(text); };
+    const say = (text) => { if (preview.seq === seq && previewOn() && !app.building && app.volume === vol) pvStatus(text); };
     (mr.study ? studyVolumes(stack, say) : Promise.resolve([]))
-      .then((others) => brainAnswer(vol, mr.model, (p, text) => say(text), others))
-      .then((ai) => { if (app.volume !== vol) { preview.busy = false; return pumpPreview(); } preview.series = ai.study ? ai.study.used : 1; sendPreview(vol, stack, mr, ai); })
-      .catch((err) => { preview.busy = false; pvStatus(`The AI model could not run (${err.message}). Pick “Classic” under “Brain finder”.`); });
+      .then((others) => {
+        if (ctl.signal.aborted || preview.seq !== seq || !previewOn() || app.building || app.volume !== vol) {
+          throw Object.assign(new Error('Preview canceled'), { name: 'AbortError' });
+        }
+        return brainAnswer(vol, mr.model, (p, text) => say(text), others, ctl.signal);
+      })
+      .then((ai) => {
+        if (preview.abort === ctl) preview.abort = null;
+        if (preview.seq !== seq) return;
+        if (!previewOn() || app.building || app.volume !== vol) {
+          preview.busy = false;
+          return pumpPreview();
+        }
+        preview.series = ai.study ? ai.study.used : 1;
+        sendPreview(vol, stack, mr, ai, seq);
+      })
+      .catch((err) => {
+        if (preview.abort === ctl) preview.abort = null;
+        if (preview.seq !== seq) return;
+        preview.busy = false;
+        if (err?.name !== 'AbortError' && previewOn() && !app.building && app.volume === vol) {
+          pvStatus(`The AI model could not run (${err.message}). Pick “Classic” under “Brain finder”.`);
+        }
+        pumpPreview();
+      });
     return;
   }
-  sendPreview(vol, stack, mr, null);
+  sendPreview(vol, stack, mr, null, seq);
 }
-function sendPreview(vol, stack, mr, ai) {
+function sendPreview(vol, stack, mr, ai, seq) {
+  ensurePreviewWorker();
   const first = preview.volId !== vol.id;
   preview.vol = vol; preview.volId = vol.id;
   if (first) preview.aiKey = '';
@@ -1162,7 +1221,7 @@ function sendPreview(vol, stack, mr, ai) {
   if (sendAi) preview.aiKey = aiId;
   pvStatus(first ? 'Looking for the brain…' : 'Updating…');
   preview.worker.postMessage({
-    type: 'preview', id: ++preview.seq,
+    type: 'preview', id: seq,
     vol: first ? { nx: vol.nx, ny: vol.ny, nz: vol.nz, data: vol.data, origin: vol.origin, dx: vol.dx, dy: vol.dy, dz: vol.dz, basis: vol.basis } : null,
     ai: sendAi ? { labels: ai.labels, prob: ai.prob, c0: ai.c0, axes: ai.axes, classes: ai.classes, key: ai.key, cereb: ai.cereb } : null,
     opts: { voxel: 2, modality: 'MR', mr, mrInfo: { tr: stack.series.info.tr, te: stack.series.info.te, ti: stack.series.info.ti } },
@@ -1330,7 +1389,7 @@ const MR_VARIANTS = [
   { label: 'Cut off low, deep folds', set: { bottom: 165, folds: 4 }, finish: 'smooth' },
   { label: 'Overall shape only', set: { folds: -6 }, finish: 'smooth' },
 ];
-const cmp = { run: 0, abort: null, tiles: [], queue: [], busy: 0, used: 0, load: 0, done: 0, cam: null, radius: 100, vol: null, fit: 1, t0: 0 };
+const cmp = { run: 0, abort: null, tiles: [], queue: [], busy: 0, used: 0, load: 0, done: 0, cam: null, framed: false, dir: 'L', radius: 100, vol: null, fit: 1, t0: 0 };
 // AI versions: every network, each with mixes of its own settings (how sure it must
 // be, pad or shave, how much brain stem) and of finish and grid.
 const OWN_KEYS = []; // home-trained models
@@ -1471,6 +1530,8 @@ function kindDefault(stack) {
 }
 function cmpLook(dir) {
   const set = { A: [[1, 0, 0], [0, 0, -1]], P: [[-1, 0, 0], [0, 0, -1]], L: [[0, 1, 0], [0, 0, -1]], R: [[0, -1, 0], [0, 0, -1]], S: [[-1, 0, 0], [0, 1, 0]], I: [[1, 0, 0], [0, 1, 0]] }[dir];
+  if (!set || !cmp.vol) return;
+  cmp.dir = dir;
   const c = cmp.cam ? cmp.cam.center : [...cmp.vol.center];
   cmp.cam = { center: c, r: set[0], d: set[1], f: vec.cross(set[0], set[1]) };
   cmp.fit = 1;
@@ -1608,12 +1669,13 @@ function addCompare(variants) {
         tile.status.classList.add('done');
         for (const b of tile.buttons) b.disabled = false;
       }
-      if (tile.item.mesh && !cmp.cam) { // frame the first brain that arrives; the rest use the same view
+      if (tile.item.mesh && !cmp.framed) { // frame the first brain that arrives; the rest use the same view
+        cmp.framed = true;
         const p = tile.item.mesh.positions, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
         for (let i = 0; i < p.length; i += 3) for (let c = 0; c < 3; c++) { if (p[i + c] < lo[c]) lo[c] = p[i + c]; if (p[i + c] > hi[c]) hi[c] = p[i + c]; }
         cmp.radius = 0.5 * Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) * 0.8;
         cmp.cam = { center: [0, 1, 2].map((c) => (lo[c] + hi[c]) / 2) };
-        cmpLook('L');
+        cmpLook(cmp.dir || 'L');
       }
     } catch (err) {
       if (run !== cmp.run || (parentSig?.aborted && !timedOut)) return;
@@ -1653,7 +1715,7 @@ function openCompare() {
   cmp.abort?.abort();
   cmp.abort = new AbortController();
   cmp.run++; cmp.others = null;
-  Object.assign(cmp, { vol, cam: null, fit: 1, tiles: [], queue: [], busy: 0, used: 0, load: 0, done: 0 });
+  Object.assign(cmp, { vol, cam: null, framed: false, dir: 'L', fit: 1, tiles: [], queue: [], busy: 0, used: 0, load: 0, done: 0 });
   $('#compare').hidden = false;
   // two groups, each with its own heading: what the AI models make, and what the classic method makes
   const grid = $('#cmp-grid');
@@ -1763,6 +1825,9 @@ async function build() {
   const keys = [...document.querySelectorAll('#targets input[data-target]:checked')].map((i) => i.dataset.target);
   if (!keys.length) return toast('Tick at least one part to create.');
   const btn = $('#btn-build'), prog = $('#seg-progress');
+  abortPreview();
+  preview.want = false;
+  pvStatus('');
   app.building = true; btn.disabled = true; btn.textContent = 'Working…';
   prog.classList.add('on');
   const setProg = (p, text) => { prog.querySelector('i').style.width = `${Math.round(p * 100)}%`; prog.querySelector('span').textContent = text; };
