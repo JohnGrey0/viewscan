@@ -301,6 +301,46 @@ if (has('emri_small.dcm')) {
       ok(msg === 'JPEG 2000: too many packets' && dt < 50,
         `J2K cumulative multi-tile packet budget fails fast (${dt.toFixed(1)} ms): ${msg}`);
     }
+
+    // Loop 4 Finding 1: zero-packet subsampled tiles short-circuit cleanly without CPU DoS,
+    // while normal subsampled tiles still decode to the exact expected sample coordinates.
+    {
+      const emptyTileSots = [];
+      for (let t = 0; t < 4080; t++) {
+        if (t % 255 !== 0) emptyTileSots.push(...mkSot([0x00], t));
+      }
+      const zeroPacketStream = new Uint8Array([
+        ...soc,
+        ...mkSiz({ tx0: 0, ty0: 0, x0: 0, y0: 0, x1: 4080, y1: 1, tw: 1, th: 1, nc: 4, dx: 255, dy: 1 }),
+        ...mkCod({ order: 0, layers: 1024, levels: 32 }),
+        ...qcd32,
+        ...emptyTileSots,
+      ]);
+      const t0 = performance.now();
+      const resEmpty = decodeJpeg2000(zeroPacketStream, 64);
+      const dt = performance.now() - t0;
+      ok(resEmpty.width === 16 && resEmpty.height === 1 && resEmpty.components === 4 && resEmpty.data.length === 64 && dt < 100,
+        `J2K 4,064 zero-packet subsampled tiles (dx=255, tw=1, layers=1024, levels=32) finish fast (${dt.toFixed(1)} ms)`);
+
+      // Normal subsampled image (4x4 reference grid, dx=2, dy=2 -> 2x2 output; 8 tiles of 1x2,
+      // where tiles 0,2,4,6 carry 1 sample each and tiles 1,3,5,7 are empty-sample tiles).
+      const subBase = [
+        ...soc,
+        ...mkSiz({ tx0: 0, ty0: 0, x0: 0, y0: 0, x1: 4, y1: 4, tw: 1, th: 2, nc: 1, dx: 2, dy: 2 }),
+        ...mkCod({ order: 0, layers: 1, levels: 0 }),
+        ...qcd,
+      ];
+      const allTiles = decodeJpeg2000(new Uint8Array([
+        ...subBase,
+        ...Array.from({ length: 8 }, (_, t) => mkSot([0x00], t)).flat(),
+      ]), 4);
+      const diagTiles = decodeJpeg2000(new Uint8Array([
+        ...subBase, ...mkSot([0x00], 0), ...mkSot([0x00], 1), ...mkSot([0x00], 5), ...mkSot([0x00], 6),
+      ]), 4);
+      ok(allTiles.width === 2 && allTiles.height === 2 && Array.from(allTiles.data).join(',') === '128,128,128,128'
+        && Array.from(diagTiles.data).join(',') === '128,0,0,128',
+        'J2K normal subsampled tiles mixed with empty-sample tiles decode accurately');
+    }
   }
 
   // Loop 2 Finding 2: pixels.js and series.js validate integer rows/cols and supported SamplesPerPixel

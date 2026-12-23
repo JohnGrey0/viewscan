@@ -202,6 +202,7 @@ function layoutTile(cs, t, budget = { packets: 0 }) {
   if (!(tx1 > tx0 && ty1 > ty0)) throw new Error('JPEG 2000: invalid image or tile size');
   const cod = tile.cod || cs.cod;
   if (cod.layers < 1 || cod.layers > MAX_LAYERS) throw new Error('JPEG 2000: invalid layer count');
+  if (s.comps.every((sc) => Math.ceil(tx1 / sc.dx) <= Math.ceil(tx0 / sc.dx) || Math.ceil(ty1 / sc.dy) <= Math.ceil(ty0 / sc.dy))) return { cod, comps: [] };
   const comps = s.comps.map((sc, c) => {
     const st = tile.coc[c] || tile.cod || cs.coc[c] || cs.cod, qn = tile.qcc[c] || tile.qcd || cs.qcc[c] || cs.qcd;
     const cx0 = Math.ceil(tx0 / sc.dx), cy0 = Math.ceil(ty0 / sc.dy), cx1 = Math.ceil(tx1 / sc.dx), cy1 = Math.ceil(ty1 / sc.dy);
@@ -262,6 +263,7 @@ function packetOrder(cod, comps) {
   let total = 0;
   for (const c of comps) for (const r of c.res) total += r.at.length * cod.layers;
   if (total > MAX_PACKETS) throw new Error('JPEG 2000: too many packets');
+  if (!total) return [];
   const out = [], L = cod.layers, maxR = Math.max(...comps.map((c) => c.res.length));
   const each = (r, c, fn) => { if (r < comps[c].res.length) for (let k = 0; k < comps[c].res[r].at.length; k++) fn(k); };
   if (cod.order === 0) { // layer, resolution, component, position
@@ -609,6 +611,7 @@ export function decodeJpeg2000(bytes, expect) {
     const tile = cs.tiles[t];
     if (!tile || !tile.parts.length) continue;
     const { cod, comps } = layoutTile(cs, t, budget);
+    if (!comps.length) continue;
     readPackets(tile.parts.length === 1 ? tile.parts[0] : join(tile.parts).subarray(0, tile.parts.reduce((n, p) => n + p.length, 0)), cod, comps);
     const planes = comps.map((comp) => {
       for (const res of comp.res) for (const band of res.bands) for (const pr of band.precincts) for (const cb of pr.blocks) if (cb.segs.length) decodeBlock(cb, band, comp.st.style, comp.reversible);
