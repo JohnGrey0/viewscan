@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import net from 'node:net';
 import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,7 @@ import { summarize, organize, MAX_FRAMES } from '../public/js/series.js';
 import { decodeFrame, UnsupportedError } from '../public/js/pixels.js';
 import { decodeRle } from '../public/js/codecs/rle.js';
 import { decodeJpeg2000 } from '../public/js/codecs/jpeg2000.js';
+import { decodeJpegLossless } from '../public/js/codecs/jpegll.js';
 import { Volume } from '../public/js/volume.js';
 import { brainModel, brainAnswer } from '../public/js/segment.js';
 import { loadFix, fixStore } from '../public/js/fixes.js';
@@ -214,9 +216,9 @@ if (has('emri_small.dcm')) {
       return [0xff, 0x51, len >> 8, len & 255, 0, 0, ...u32b(x1), ...u32b(y1), ...u32b(x0), ...u32b(y0),
         ...u32b(tw), ...u32b(th), ...u32b(tx0), ...u32b(ty0), nc >> 8, nc & 255, ...comps];
     };
-    const mkCod = ({ flags = 0, order = 0, layers = 1, levels = 0, prec = [] } = {}) => {
+    const mkCod = ({ flags = 0, order = 0, layers = 1, levels = 0, xcb = 2, ycb = 2, prec = [] } = {}) => {
       const len = 12 + prec.length;
-      return [0xff, 0x52, len >> 8, len & 255, flags, order, layers >> 8, layers & 255, 0, levels, 2, 2, 0, 1, ...prec];
+      return [0xff, 0x52, len >> 8, len & 255, flags, order, layers >> 8, layers & 255, 0, levels, xcb, ycb, 0, 1, ...prec];
     };
     const qcd = [0xff, 0x5c, 0, 4, 0x40, 0x40];
     const mkSot = (body, index = 0) => {
@@ -340,6 +342,190 @@ if (has('emri_small.dcm')) {
       ok(allTiles.width === 2 && allTiles.height === 2 && Array.from(allTiles.data).join(',') === '128,128,128,128'
         && Array.from(diagTiles.data).join(',') === '128,0,0,128',
         'J2K normal subsampled tiles mixed with empty-sample tiles decode accurately');
+    }
+
+    // Loop 5 Finding 2: JPEG 2000 cumulative code-block cap (MAX_CODEBLOCKS = 262,144)
+    {
+      // 80-byte codestream: 8192x8192 image, 1 tile, 4x4 code-blocks (xcb=0 -> 2^2=4, ycb=0 -> 2^2=4) -> 4,194,304 code-blocks
+      const cbBomb = new Uint8Array([
+        ...soc,
+        ...mkSiz({ x1: 8192, y1: 8192, tw: 8192, th: 8192 }),
+        ...mkCod({ layers: 1, levels: 0, xcb: 0, ycb: 0 }),
+        ...qcd,
+        ...mkSot([0x00]),
+      ]);
+      const t0 = performance.now();
+      let msg = 'no error';
+      try { decodeJpeg2000(cbBomb); } catch (e) { msg = e.message; }
+      const dt = performance.now() - t0;
+      ok(cbBomb.length === 80 && msg === 'JPEG 2000: too many code-blocks' && dt < 50,
+        `J2K 80-byte 8192x8192 4x4 code-block bomb rejected fast (${dt.toFixed(1)} ms): ${msg}`);
+
+      // Cumulative across 2 tiles: 4096x2048 split into 2 tiles of 2048x2048 with 8x4 code-blocks -> 131,072 blocks each, 262,144 ok;
+      // with 3 tiles of 2048x2048 -> 393,216 > 262,144 rejected
+      const multiCb = new Uint8Array([
+        ...soc,
+        ...mkSiz({ x1: 6144, y1: 2048, tw: 2048, th: 2048 }),
+        ...mkCod({ layers: 1, levels: 0, xcb: 1, ycb: 0 }), // 8x4 blocks -> 256*512 = 131,072 per tile
+        ...qcd,
+        ...mkSot([0x00], 0), ...mkSot([0x00], 1), ...mkSot([0x00], 2),
+      ]);
+      let msg2 = 'no error';
+      try { decodeJpeg2000(multiCb); } catch (e) { msg2 = e.message; }
+      ok(msg2 === 'JPEG 2000: too many code-blocks', `J2K cumulative multi-tile code-block cap rejects cleanly: ${msg2}`);
+    }
+  }
+
+  // Loop 5 Finding 3: JPEG Lossless marker bounds, parameter validation, s > 16, and mid-row DRI restart
+  {
+    const jllFails = (label, bytes, re) => {
+      let msg = 'no error';
+      try { decodeJpegLossless(new Uint8Array(bytes)); } catch (e) { msg = e.message; }
+      ok(re.test(msg), `JPEG-LL ${label}: ${msg}`);
+    };
+    // Truncated markers
+    jllFails('truncated marker length', [0xff, 0xd8, 0xff, 0xc3, 0x00], /truncated marker/i);
+    jllFails('marker length < 2', [0xff, 0xd8, 0xff, 0xc3, 0x00, 0x01], /truncated marker/i);
+    jllFails('marker length past end', [0xff, 0xd8, 0xff, 0xc3, 0x00, 0x20, 0x08], /truncated marker/i);
+    jllFails('truncated SOF3', [0xff, 0xd8, 0xff, 0xc3, 0x00, 0x05, 8, 0, 2], /truncated SOF3/i);
+    jllFails('truncated DHT header', [0xff, 0xd8, 0xff, 0xc4, 0x00, 0x0a, 0, 1, 0, 0, 0, 0, 0, 0], /truncated DHT/i);
+    jllFails('truncated DHT symbols', [0xff, 0xd8, 0xff, 0xc4, 0x00, 19, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], /truncated DHT/i);
+    jllFails('truncated DRI', [0xff, 0xd8, 0xff, 0xdd, 0x00, 0x03, 0x00], /truncated DRI/i);
+    jllFails('truncated SOS', [0xff, 0xd8, 0xff, 0xda, 0x00, 0x04, 1, 1], /truncated SOS/i);
+
+    const mkJll = ({ prec = 8, w = 2, h = 2, nc = 1, psv = 1, pt = 0, dri = 0, dhtSyms = [0], dhtCounts = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], body = [0, 0] } = {}) => {
+      const sofComps = [];
+      const sosComps = [];
+      for (let i = 1; i <= nc; i++) { sofComps.push(i, 0x11, 0); sosComps.push(i, 0); }
+      const sofLen = 8 + nc * 3;
+      const dhtLen = 2 + 17 + dhtSyms.length;
+      const sosLen = 6 + nc * 2;
+      const driSeg = dri > 0 ? [0xff, 0xdd, 0, 4, dri >> 8, dri & 255] : [];
+      return [
+        0xff, 0xd8,
+        0xff, 0xc4, dhtLen >> 8, dhtLen & 255, 0, ...dhtCounts, ...dhtSyms,
+        0xff, 0xc3, sofLen >> 8, sofLen & 255, prec, h >> 8, h & 255, w >> 8, w & 255, nc, ...sofComps,
+        ...driSeg,
+        0xff, 0xda, sosLen >> 8, sosLen & 255, nc, ...sosComps, psv, 0, pt,
+        ...body,
+        0xff, 0xd9,
+      ];
+    };
+    jllFails('precision = 0', mkJll({ prec: 0 }), /invalid sample precision/i);
+    jllFails('precision = 17', mkJll({ prec: 17 }), /invalid sample precision/i);
+    jllFails('pt >= precision', mkJll({ prec: 8, pt: 8 }), /invalid point transform/i);
+    jllFails('nc = 0', mkJll({ nc: 0 }), /invalid component count/i);
+    jllFails('nc = 5', mkJll({ nc: 5 }), /invalid component count/i);
+    jllFails('image > 2^26 samples', mkJll({ w: 16384, h: 16384 }), /too large/i);
+    jllFails('Huffman symbol s > 16', mkJll({ dhtSyms: [25], body: [0x00, 0x00] }), /bad Huffman code/i);
+
+    // Mid-row DRI restart predictor test:
+    // Huffman table: len 1 code '0' -> s=0 (diff 0); len 2 code '10' -> s=1 (1 bit: 1=>+1, 0=>-1); len 2 code '11' -> s=5 (5 bits: 10100=>+20)
+    const dhtCounts = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const dhtSyms = [0, 1, 5];
+    const packBits = (bits) => {
+      const out = [];
+      let cur = 0, n = 0;
+      for (const ch of bits) {
+        if (ch !== '0' && ch !== '1') continue;
+        cur = (cur << 1) | (ch === '1' ? 1 : 0);
+        if (++n === 8) { out.push(cur); if (cur === 0xff) out.push(0x00); cur = 0; n = 0; }
+      }
+      if (n > 0) { cur <<= (8 - n); out.push(cur); if (cur === 0xff) out.push(0x00); }
+      return out;
+    };
+    const encDiff = (d) => {
+      if (d === 0) return '0';
+      if (d === 1) return '101';
+      if (d === -1) return '100';
+      if (d === 20) return '1110100';
+      throw new Error(`unexpected diff ${d}`);
+    };
+    // 4x3 image, DRI=3 (mid-row restarts at (0,3), (1,2), (2,1)), psv=2 (vertical predictor):
+    // Interval 0: (+20, 0, 0) -> 148, 148, 148
+    // RST0 -> Interval 1: (-1, 0, 0) -> (0,3)=127, (1,0)=127 (uses out[i-nc], NOT out[0]=148), (1,1)=127
+    // RST1 -> Interval 2: (+1, 0, 0) -> (1,2)=129, (1,3)=129, (2,0)=129
+    // RST2 -> Interval 3: (0, 0, 0)  -> (2,1)=128, (2,2)=128, (2,3)=128
+    const dri3Body = [
+      ...packBits(encDiff(20) + encDiff(0) + encDiff(0)), 0xff, 0xd0,
+      ...packBits(encDiff(-1) + encDiff(0) + encDiff(0)), 0xff, 0xd1,
+      ...packBits(encDiff(1) + encDiff(0) + encDiff(0)), 0xff, 0xd2,
+      ...packBits(encDiff(0) + encDiff(0) + encDiff(0)),
+    ];
+    const rDri3 = decodeJpegLossless(new Uint8Array(mkJll({ w: 4, h: 3, psv: 2, dri: 3, dhtCounts, dhtSyms, body: dri3Body })), 12);
+    ok(Array.from(rDri3.data).join(',') === '148,148,148,127,127,127,129,129,129,128,128,128',
+      `JPEG-LL mid-row DRI=3 resets predictor at restart boundaries (${Array.from(rDri3.data).join(',')})`);
+
+    // 4x3 image, DRI=5 (interval longer than width, testing rstPos >= width after mid-row restart), psv=2:
+    // Interval 0: (+20, 0, 0, 0, +1) -> (0,0..3)=148, (1,0)=149 (x===0 -> out[0]+1)
+    // RST0 at (1,1) -> Interval 1: (-1, 0, 0, 0, +1) -> (1,1)=127, (1,2)=127, (1,3)=127, (2,0)=127, (2,1)=128 (psv=2 -> rb=(1,1)=127, +1=128)
+    // RST1 at (2,2) -> Interval 2: (0, 0) -> (2,2)=128, (2,3)=128
+    const dri5Body = [
+      ...packBits(encDiff(20) + encDiff(0) + encDiff(0) + encDiff(0) + encDiff(1)), 0xff, 0xd0,
+      ...packBits(encDiff(-1) + encDiff(0) + encDiff(0) + encDiff(0) + encDiff(1)), 0xff, 0xd1,
+      ...packBits(encDiff(0) + encDiff(0)),
+    ];
+    const rDri5 = decodeJpegLossless(new Uint8Array(mkJll({ w: 4, h: 3, psv: 2, dri: 5, dhtCounts, dhtSyms, body: dri5Body })), 12);
+    ok(Array.from(rDri5.data).join(',') === '148,148,148,148,149,127,127,127,127,128,128,128',
+      `JPEG-LL mid-row DRI=5 handles both <width and >=width predictors (${Array.from(rDri5.data).join(',')})`);
+  }
+
+  // Loop 5 Finding 4: Stack.accept() per-stack byte cap and allocation error handling
+  {
+    const origWorker = globalThis.Worker;
+    globalThis.Worker = class MockWorker { postMessage() {} terminate() {} };
+    try {
+      const { Stack, MAX_STACK_BYTES } = await import('../public/js/loader.js');
+      // 1. Over-cap initial Int16 allocation (2048 * 2048 * 200 * 2 = 1.677 GB > 1.2 GB)
+      const sBig = new Stack({ id: 'big1', n: 200, rows: 2048, cols: 2048, frames: [] }, {}, {}, {});
+      const ev1 = [];
+      sBig.on((k, i) => ev1.push([k, i]));
+      sBig.accept(0, { rows: 2048, cols: 2048, data: new Int16Array(4) });
+      ok(MAX_STACK_BYTES === 1.2e9 && sBig.buffer === null && sBig.failed === 1 && sBig.loaded === 1
+        && sBig.frames[0]?.error === 'This series is too large to load into memory'
+        && ev1.length === 1 && ev1[0][0] === 'frame' && ev1[0][1] === 0,
+        'Stack.accept() rejects over-cap initial Int16 allocation cleanly');
+
+      // 2. Over-cap Float32 upgrade (2048 * 2048 * 100 * 4 = 1.677 GB > 1.2 GB)
+      const sUp = new Stack({ id: 'big2', n: 100, rows: 2048, cols: 2048, frames: [] }, {}, {}, {});
+      const sentinelBuf = new Int16Array(1);
+      sUp.buffer = sentinelBuf;
+      const ev2 = [];
+      sUp.on((k, i) => ev2.push([k, i]));
+      sUp.accept(1, { rows: 2048, cols: 2048, data: new Float32Array(4) });
+      ok(sUp.buffer === sentinelBuf && sUp.failed === 1 && sUp.loaded === 1
+        && sUp.frames[1]?.error === 'This series is too large to load into memory'
+        && ev2.length === 1 && ev2[0][1] === 1,
+        'Stack.accept() rejects over-cap Float32 upgrade without clobbering existing buffer');
+
+      // 3. Thrown allocation RangeError caught gracefully (both initial and Float32 upgrade)
+      const OrigI16 = globalThis.Int16Array;
+      const OrigF32 = globalThis.Float32Array;
+      const sampleI16 = new OrigI16(4);
+      const sampleF32 = new OrigF32(4);
+      try {
+        const sOom1 = new Stack({ id: 'oom1', n: 2, rows: 2, cols: 2, frames: [] }, {}, {}, {});
+        globalThis.Int16Array = function ThrowingInt16() { throw new RangeError('OOM'); };
+        sOom1.accept(0, { rows: 2, cols: 2, data: sampleI16 });
+        globalThis.Int16Array = OrigI16;
+
+        const sOom2 = new Stack({ id: 'oom2', n: 2, rows: 2, cols: 2, frames: [] }, {}, {}, {});
+        sOom2.accept(0, { rows: 2, cols: 2, data: sampleI16, min: 0, max: 1 });
+        globalThis.Float32Array = new Proxy(OrigF32, {
+          construct() { throw new RangeError('OOM'); },
+        });
+        sOom2.accept(1, { rows: 2, cols: 2, data: sampleF32, min: 0, max: 1 });
+        ok(sOom1.buffer === null && sOom1.failed === 1 && sOom1.loaded === 1
+          && /too large to load into memory/i.test(sOom1.frames[0]?.error || '')
+          && sOom2.buffer instanceof OrigI16 && sOom2.failed === 1 && sOom2.loaded === 2
+          && /too large to load into memory/i.test(sOom2.frames[1]?.error || ''),
+          'Stack.accept() catches RangeError on initial and Float32 upgrade allocations');
+      } finally {
+        globalThis.Int16Array = OrigI16;
+        globalThis.Float32Array = OrigF32;
+      }
+    } finally {
+      globalThis.Worker = origWorker;
     }
   }
 
@@ -608,7 +794,7 @@ if (has('emri_small.dcm')) {
     const port = 18900 + Math.floor(Math.random() * 900);
     const serverPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'server.js');
     const child = spawn(process.execPath, [serverPath], {
-      env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', SCANS_DIR: scansDir, CACHE_DIR: cacheDir, BASIC_AUTH: 'user:secret123' },
+      env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', SCANS_DIR: scansDir, CACHE_DIR: cacheDir, BASIC_AUTH: 'user:secret123', ALLOWED_HOSTS: 'scans.glab.server, viewscan.local; alt.home' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const req = (method, reqPath, headers = {}, body = null) => new Promise((resolve, reject) => {
@@ -632,8 +818,44 @@ if (has('emri_small.dcm')) {
       const host = `127.0.0.1:${port}`;
 
       const hz = await req('GET', '/healthz');
-      ok(hz.status === 200 && hz.headers['x-content-type-options'] === 'nosniff' && hz.headers['x-frame-options'] === 'SAMEORIGIN'
-        && hz.headers['referrer-policy'] === 'no-referrer' && !!hz.headers['content-security-policy'], 'server /healthz returns 200 with security headers');
+      const hzEvilHost = await req('GET', '/healthz', { Host: 'evil.example' });
+      ok(hz.status === 200 && hzEvilHost.status === 200 && hz.headers['x-content-type-options'] === 'nosniff' && hz.headers['x-frame-options'] === 'SAMEORIGIN'
+        && hz.headers['referrer-policy'] === 'no-referrer' && !!hz.headers['content-security-policy'], 'server /healthz returns 200 (Host-exempt) with security headers');
+
+      // Loop 5 Finding 1: Host header validation (DNS rebinding protection)
+      const hEvil = await req('GET', '/api/library', { Authorization: auth, Host: 'evil.example' });
+      const hEvilPort = await req('GET', '/', { Authorization: auth, Host: 'evil.example:8127' });
+      const hBadPort = await req('GET', '/api/library', { Authorization: auth, Host: 'localhost:abc' });
+      const hBadBrack = await req('GET', '/api/library', { Authorization: auth, Host: '[localhost]:8127' });
+      const hAt = await req('GET', '/api/library', { Authorization: auth, Host: 'evil.example@localhost' });
+      const rawReqStatus = (raw) => new Promise((resolve, reject) => {
+        const sock = net.connect(port, '127.0.0.1', () => sock.end(raw));
+        let out = '';
+        sock.on('data', (c) => { out += c.toString('utf8'); });
+        sock.on('end', () => resolve(Number(out.split(' ')[1])));
+        sock.on('error', reject);
+      });
+      const hEmpty = await rawReqStatus(`GET /api/library HTTP/1.1\r\nHost:\r\nAuthorization: ${auth}\r\nConnection: close\r\n\r\n`);
+      const hMissing = await rawReqStatus(`GET /api/library HTTP/1.0\r\nAuthorization: ${auth}\r\n\r\n`);
+      const hLocal = await req('GET', '/api/library', { Authorization: auth, Host: `localhost:${port}` });
+      const hIp4 = await req('GET', '/api/library', { Authorization: auth, Host: `127.0.0.1:${port}` });
+      const hIp6 = await req('GET', '/api/library', { Authorization: auth, Host: `[::1]:${port}` });
+      const hAllow1 = await req('GET', '/api/library', { Authorization: auth, Host: 'SCANS.GLAB.SERVER:443' });
+      const hAllow2 = await req('GET', '/api/library', { Authorization: auth, Host: 'viewscan.local' });
+      const hAllow3 = await req('GET', '/api/library', { Authorization: auth, Host: 'alt.home:8127' });
+      ok(hEvil.status === 421 && hEvilPort.status === 421 && hBadPort.status === 421 && hBadBrack.status === 421
+        && hAt.status === 421 && hEmpty === 421 && hMissing === 421
+        && hLocal.status === 200 && hIp4.status === 200 && hIp6.status === 200
+        && hAllow1.status === 200 && hAllow2.status === 200 && hAllow3.status === 200,
+        'server validates Host header: 421 on missing/malformed/unlisted, 200 on localhost/IP/IPv6/ALLOWED_HOSTS');
+
+      // Loop 5 LOW: static dot-files rejected with 403
+      const dot1 = await req('GET', '/.env', { Authorization: auth });
+      const dot2 = await req('GET', '/.git/config', { Authorization: auth });
+      const dot3 = await req('GET', '/js/.DS_Store', { Authorization: auth });
+      const dot4 = await req('GET', '/%2eenv', { Authorization: auth });
+      ok(dot1.status === 403 && dot2.status === 403 && dot3.status === 403 && dot4.status === 403,
+        'server rejects dot-segments in static file paths with 403');
 
       const noAuth = await req('GET', '/api/library');
       const badScheme = await req('GET', '/api/library', { Authorization: Buffer.from('user:secret123').toString('base64') });
@@ -673,13 +895,17 @@ if (has('emri_small.dcm')) {
         && conc.every((r) => r.status === 200) && tmpLeft.length === 0,
         'PUT /api/fix validates origin/null, content-type, JSON shape, 4 MB cap, and atomic unique tmp');
 
-      // Finding 12: PUT /api/fix strips non-whitelisted fields before saving
-      const dirtyBody = JSON.stringify({ ...JSON.parse(validBody), injected: 'should-be-stripped', extraObj: { x: 1 } });
+      // Finding 12: PUT /api/fix strips non-whitelisted fields and validates ISO saved date cleanly
+      const dirtyBody = JSON.stringify({ ...JSON.parse(validBody), saved: '2026-12-23TABCDE', injected: 'should-be-stripped', extraObj: { x: 1 } });
       const fixDirty = await req('PUT', '/api/fix/s2', { Authorization: auth, Host: host, Origin: `http://${host}`, 'Content-Type': 'application/json' }, dirtyBody);
       const fixClean = await req('GET', '/api/fix/s2', { Authorization: auth });
       const cleanObj = JSON.parse(fixClean.body);
-      ok(fixDirty.status === 200 && cleanObj.injected === undefined && cleanObj.extraObj === undefined && cleanObj.gz === JSON.parse(validBody).gz,
-        'PUT /api/fix serializes only whitelisted fields');
+      const goodDateBody = JSON.stringify({ ...JSON.parse(validBody), saved: '2026-12-23T12:34:56.789Z' });
+      const fixGoodDate = await req('PUT', '/api/fix/s3', { Authorization: auth, Host: host, Origin: `http://${host}`, 'Content-Type': 'application/json' }, goodDateBody);
+      const goodDateObj = JSON.parse((await req('GET', '/api/fix/s3', { Authorization: auth })).body);
+      ok(fixDirty.status === 200 && cleanObj.injected === undefined && cleanObj.extraObj === undefined && cleanObj.saved === undefined && cleanObj.gz === JSON.parse(validBody).gz
+        && fixGoodDate.status === 200 && goodDateObj.saved === '2026-12-23T12:34:56.789Z',
+        'PUT /api/fix serializes only whitelisted fields and rejects malformed saved timestamps');
 
       // Wait briefly for initial index to finish and verify tiny.dcm was indexed without empty.dcm or 20 MB bighdr.dcm crashing it
       let lib = null;
@@ -697,6 +923,27 @@ if (has('emri_small.dcm')) {
       const f304 = await req('GET', `/api/file/${fid}`, { Authorization: auth, 'If-None-Match': fRes.headers.etag });
       ok(fRes.status === 200 && fRes.headers['cache-control'] === 'no-store' && f304.status === 304 && f304.headers['cache-control'] === 'no-store',
         'GET /api/file/:id sets Cache-Control: no-store when BASIC_AUTH is enabled');
+
+      // Loop 5 LOW: startup warning logged when BASIC_AUTH is unset
+      const noAuthPort = port + 1;
+      const noAuthChild = spawn(process.execPath, [serverPath], {
+        env: { ...process.env, PORT: String(noAuthPort), HOST: '127.0.0.1', SCANS_DIR: scansDir, CACHE_DIR: cacheDir, BASIC_AUTH: '' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      try {
+        let stderrText = '';
+        noAuthChild.stderr.on('data', (d) => { stderrText += d.toString('utf8'); });
+        await new Promise((resolve, reject) => {
+          const dl = setTimeout(() => reject(new Error('no-auth server did not start')), 8000);
+          noAuthChild.stdout.on('data', (d) => { if (d.toString().includes('Viewscan')) { clearTimeout(dl); resolve(); } });
+          noAuthChild.on('exit', (code) => { clearTimeout(dl); reject(new Error(`no-auth server exited ${code}`)); });
+        });
+        await new Promise((r) => setTimeout(r, 50));
+        ok(/BASIC_AUTH/i.test(stderrText), 'server logs startup warning when BASIC_AUTH is unset');
+      } finally {
+        noAuthChild.kill();
+        await new Promise((r) => noAuthChild.once('exit', r));
+      }
     } finally {
       child.kill();
       await new Promise((r) => child.once('exit', r));

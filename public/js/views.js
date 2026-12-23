@@ -581,6 +581,7 @@ export class View3D extends ViewBase {
     this.badge.textContent = '3D';
     this.el.style.setProperty('--plane', '#a78bfa');
   }
+  destroy() { clearTimeout(this.idle); super.destroy(); }
   leftTool() { return 'rotate'; }
   setVolume(vol) {
     this.vol = vol;

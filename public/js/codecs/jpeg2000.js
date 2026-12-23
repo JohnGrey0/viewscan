@@ -26,6 +26,7 @@ const no = (what) => { throw new Error(`JPEG 2000: ${what} is not supported`); }
 
 const MAX_LAYERS = 1024;
 const MAX_PACKETS = 1 << 20;
+const MAX_CODEBLOCKS = 1 << 18;
 
 // ------------------------------------------------------------------ markers --
 function parseStyle(d, o, len, precincts) {
@@ -192,7 +193,7 @@ class HeaderBits {
 const BANDS = [[{ type: 0, xo: 0, yo: 0 }], [{ type: 1, xo: 1, yo: 0 }, { type: 2, xo: 0, yo: 1 }, { type: 3, xo: 1, yo: 1 }]]; // LL | HL, LH, HH
 const GAIN = [0, 1, 1, 2];
 
-function layoutTile(cs, t, budget = { packets: 0 }) {
+function layoutTile(cs, t, budget = { packets: 0, blocks: 0 }) {
   const s = cs.siz, tile = cs.tiles[t];
   const across = Math.ceil((s.x1 - s.tx0) / s.tw), down = Math.ceil((s.y1 - s.ty0) / s.th);
   if (t < 0 || t >= across * down) throw new Error('JPEG 2000: invalid tile index');
@@ -236,6 +237,8 @@ function layoutTile(cs, t, budget = { packets: 0 }) {
           const pr = { blocks: [], incl: null, zero: null };
           if (ax1 > ax0 && ay1 > ay0) {
             const gx0 = Math.floor(ax0 / cbwS), gx1 = ceilShift(ax1, cbw), gy0 = Math.floor(ay0 / cbhS), gy1 = ceilShift(ay1, cbh);
+            budget.blocks += (gx1 - gx0) * (gy1 - gy0);
+            if (budget.blocks > MAX_CODEBLOCKS) throw new Error('JPEG 2000: too many code-blocks');
             for (let gy = gy0; gy < gy1; gy++) for (let gx = gx0; gx < gx1; gx++) {
               const kx0 = Math.max(ax0, gx * cbwS), kx1 = Math.min(ax1, (gx + 1) * cbwS), ky0 = Math.max(ay0, gy * cbhS), ky1 = Math.min(ay1, (gy + 1) * cbhS);
               pr.blocks.push({ x: kx0 - bx0, y: ky0 - by0, w: kx1 - kx0, h: ky1 - ky0, included: false, zero: 0, lblock: 3, passes: 0, segs: [] });
@@ -606,7 +609,7 @@ export function decodeJpeg2000(bytes, expect) {
   const depth = c0.depth, signed = c0.signed;
   const Out = depth <= 8 && !signed ? Uint8Array : depth <= 16 ? (signed ? Int16Array : Uint16Array) : signed ? Int32Array : Uint32Array;
   const data = new Out(width * height * nc);
-  const budget = { packets: 0 };
+  const budget = { packets: 0, blocks: 0 };
   for (let t = 0; t < cs.tiles.length; t++) {
     const tile = cs.tiles[t];
     if (!tile || !tile.parts.length) continue;

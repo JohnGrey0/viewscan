@@ -1,6 +1,7 @@
 // loader.js — worker pool + Stack (the decoded frames of one series/volume).
 
 const POOL_SIZE = Math.max(2, Math.min(8, (navigator.hardwareConcurrency || 4) - 1));
+export const MAX_STACK_BYTES = 1.2e9;
 
 class Pool {
   constructor(n) {
@@ -143,6 +144,10 @@ export class Stack {
       this.frames[i] = { error: fr.error };
       this.failed++;
     } else if (fr.color) {
+      if (this.bytes + fr.data.byteLength > MAX_STACK_BYTES) {
+        this.frames[i] = { error: 'This series is too large to load into memory' };
+        this.failed++; this.loaded++; this.emit('frame', i); return;
+      }
       this.frames[i] = fr;
       this.bytes += fr.data.byteLength;
     } else {
@@ -152,12 +157,32 @@ export class Stack {
         this.failed++; this.loaded++; this.emit('frame', i); return;
       }
       const isFloat = fr.data instanceof Float32Array;
+      const bytesPerElem = isFloat ? 4 : 2;
       if (!this.buffer) {
-        this.buffer = isFloat ? new Float32Array(size * this.n) : new Int16Array(size * this.n);
+        if (size * this.n * bytesPerElem > MAX_STACK_BYTES) {
+          this.frames[i] = { error: 'This series is too large to load into memory' };
+          this.failed++; this.loaded++; this.emit('frame', i); return;
+        }
+        try {
+          this.buffer = isFloat ? new Float32Array(size * this.n) : new Int16Array(size * this.n);
+        } catch {
+          this.frames[i] = { error: 'This series is too large to load into memory' };
+          this.failed++; this.loaded++; this.emit('frame', i); return;
+        }
         this.bytes = this.buffer.byteLength;
       } else if (isFloat && !(this.buffer instanceof Float32Array)) {
         // a frame needs floating point: upgrade the whole stack
-        const up = new Float32Array(size * this.n);
+        if (size * this.n * 4 > MAX_STACK_BYTES) {
+          this.frames[i] = { error: 'This series is too large to load into memory' };
+          this.failed++; this.loaded++; this.emit('frame', i); return;
+        }
+        let up;
+        try {
+          up = new Float32Array(size * this.n);
+        } catch {
+          this.frames[i] = { error: 'This series is too large to load into memory' };
+          this.failed++; this.loaded++; this.emit('frame', i); return;
+        }
         up.set(this.buffer);
         this.buffer = up; this.bytes = up.byteLength;
         this.frames.forEach((f, k) => { if (f && f.data && !f.color) f.data = up.subarray(k * size, (k + 1) * size); });

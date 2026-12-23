@@ -11,8 +11,10 @@
 //   VIEWSCAN_DIRS  extra project folders, separated by ";"
 //   CACHE_DIR      where the header index is kept (default: .cache here)
 //   BASIC_AUTH     "user:password" to ask for a login (scans are medical data)
+//   ALLOWED_HOSTS  extra hostnames accepted in the Host header (comma, semicolon or space separated)
 
 import http from 'node:http';
+import net from 'node:net';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -27,6 +29,7 @@ const CACHE_DIR = process.env.CACHE_DIR || path.join(ROOT, '.cache');
 const SCANS_DIR = path.resolve(process.env.SCANS_DIR || ROOT);
 const BASIC_AUTH = process.env.BASIC_AUTH || '';
 const BASIC_AUTH_HASH = BASIC_AUTH ? crypto.createHash('sha256').update(Buffer.from(BASIC_AUTH, 'utf8')).digest() : null;
+const ALLOWED_HOSTS = new Set((process.env.ALLOWED_HOSTS || '').split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean));
 const CACHE_FILE = path.join(CACHE_DIR, 'index.json');
 const FIX_DIR = path.join(CACHE_DIR, 'fixes'); // marks made by hand on the slices ("Fix brain"): one file per series, never in a scan folder
 const MAX_FIX_BYTES = 4 * 1024 * 1024;
@@ -223,6 +226,32 @@ function send(res, code, body, headers = {}) {
   res.end(body);
 }
 
+function hostAllowed(req) {
+  const raw = req.headers.host;
+  if (typeof raw !== 'string' || !raw) return false;
+  const host = raw.trim().toLowerCase();
+  if (!host || /\s/.test(host)) return false;
+  let hostname;
+  if (host.startsWith('[')) {
+    const m = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(host);
+    if (!m || (m[2] !== undefined && Number(m[2]) > 65535)) return false;
+    hostname = m[1];
+    if (!net.isIPv6(hostname)) return false;
+  } else {
+    const colon = host.indexOf(':');
+    if (colon !== -1) {
+      const port = host.slice(colon + 1);
+      if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) return false;
+      hostname = host.slice(0, colon);
+    } else {
+      hostname = host;
+    }
+    if (!hostname || hostname.includes(']')) return false;
+  }
+  if (/[/?#@\\]/.test(hostname)) return false;
+  return hostname === 'localhost' || net.isIP(hostname) !== 0 || ALLOWED_HOSTS.has(hostname);
+}
+
 function sameOrigin(req) {
   const fetchSite = req.headers['sec-fetch-site'];
   if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
@@ -251,7 +280,7 @@ function cleanFixMarks(marks) {
   out.dims = [...marks.dims];
   for (const k of ['origin', 'dx', 'dy', 'dz']) if (marks[k] !== undefined) out[k] = [...marks[k]];
   if (marks.marks !== undefined) out.marks = marks.marks;
-  if (typeof marks.saved === 'string' && /^\d{4}-\d{2}-\d{2}T[\d:.+-Z]{5,30}$/.test(marks.saved)) out.saved = marks.saved;
+  if (typeof marks.saved === 'string' && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]{5,30}$/.test(marks.saved)) out.saved = marks.saved;
   out.gz = marks.gz;
   return out;
 }
@@ -269,6 +298,7 @@ const server = http.createServer(async (req, res) => {
     const rescanning = req.method === 'POST' && p === '/api/library/rescan';
     if (req.method !== 'GET' && req.method !== 'HEAD' && !savingFix && !rescanning) return send(res, 405, 'Method not allowed');
     if (p === '/healthz') return send(res, 200, state.status === 'error' ? 'error' : 'ok', { 'Content-Type': 'text/plain' });
+    if (!hostAllowed(req)) return send(res, 421, 'Misdirected Request');
     if (BASIC_AUTH_HASH) {
       const auth = req.headers.authorization || '';
       const ok = /^Basic /i.test(auth) && crypto.timingSafeEqual(
@@ -330,6 +360,7 @@ const server = http.createServer(async (req, res) => {
 
     // static files
     const rel = p === '/' ? 'index.html' : p.replace(/^\/+/, '');
+    if (rel.split(/[\\/]/).some((seg) => seg.startsWith('.'))) return send(res, 403, 'Forbidden');
     const file = path.normalize(path.join(PUBLIC, rel));
     if (!file.startsWith(PUBLIC + path.sep)) return send(res, 403, 'Forbidden');
     const st = await fsp.stat(file).catch(() => null);
@@ -358,6 +389,7 @@ server.on('error', (err) => {
 });
 server.listen(PORT, HOST, () => {
   console.log(`Viewscan → http://localhost:${PORT}  (scans: ${SCANS_DIR}${BASIC_AUTH ? ', login on' : ''})`);
+  if (!BASIC_AUTH) console.warn('Warning: BASIC_AUTH is not set. Scans are medical data; set BASIC_AUTH="user:password" if anyone else can reach this server.');
   checkCacheWritable();
   startIndex();
 });

@@ -16,6 +16,8 @@ services:
       # Optional login, as "user:password". Scans are medical data: set this in a
       # .env file if anyone else can reach this machine.
       BASIC_AUTH: ${VIEWSCAN_AUTH:-}
+      # Extra Host header names to accept (comma, semicolon, or space separated).
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
     volumes:
       # Every folder in here is a project in the app. Set VIEWSCAN_SCANS in a .env
       # file to a dedicated scans-only directory so the app's own source folder is
