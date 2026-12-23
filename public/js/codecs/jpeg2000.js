@@ -192,7 +192,7 @@ class HeaderBits {
 const BANDS = [[{ type: 0, xo: 0, yo: 0 }], [{ type: 1, xo: 1, yo: 0 }, { type: 2, xo: 0, yo: 1 }, { type: 3, xo: 1, yo: 1 }]]; // LL | HL, LH, HH
 const GAIN = [0, 1, 1, 2];
 
-function layoutTile(cs, t) {
+function layoutTile(cs, t, budget = { packets: 0 }) {
   const s = cs.siz, tile = cs.tiles[t];
   const across = Math.ceil((s.x1 - s.tx0) / s.tw), down = Math.ceil((s.y1 - s.ty0) / s.th);
   if (t < 0 || t >= across * down) throw new Error('JPEG 2000: invalid tile index');
@@ -202,7 +202,6 @@ function layoutTile(cs, t) {
   if (!(tx1 > tx0 && ty1 > ty0)) throw new Error('JPEG 2000: invalid image or tile size');
   const cod = tile.cod || cs.cod;
   if (cod.layers < 1 || cod.layers > MAX_LAYERS) throw new Error('JPEG 2000: invalid layer count');
-  let totalPackets = 0;
   const comps = s.comps.map((sc, c) => {
     const st = tile.coc[c] || tile.cod || cs.coc[c] || cs.cod, qn = tile.qcc[c] || tile.qcd || cs.qcc[c] || cs.qcd;
     const cx0 = Math.ceil(tx0 / sc.dx), cy0 = Math.ceil(ty0 / sc.dy), cx1 = Math.ceil(tx1 / sc.dx), cy1 = Math.ceil(ty1 / sc.dy);
@@ -212,8 +211,8 @@ function layoutTile(cs, t) {
       const x0 = ceilShift(cx0, dn), y0 = ceilShift(cy0, dn), x1 = ceilShift(cx1, dn), y1 = ceilShift(cy1, dn);
       const px0 = Math.floor(x0 / 2 ** ppx), py0 = Math.floor(y0 / 2 ** ppy);
       const npw = x1 > x0 ? ceilShift(x1, ppx) - px0 : 0, nph = y1 > y0 ? ceilShift(y1, ppy) - py0 : 0;
-      totalPackets += npw * nph * cod.layers;
-      if (totalPackets > MAX_PACKETS) throw new Error('JPEG 2000: too many packets');
+      budget.packets += npw * nph * cod.layers;
+      if (budget.packets > MAX_PACKETS) throw new Error('JPEG 2000: too many packets');
       const nb = r === 0 ? NL : NL - r + 1; // how many times this band was split off
       const bands = BANDS[r === 0 ? 0 : 1].map((b, bi) => {
         const half = nb > 0 ? 2 ** (nb - 1) : 0;
@@ -605,10 +604,11 @@ export function decodeJpeg2000(bytes, expect) {
   const depth = c0.depth, signed = c0.signed;
   const Out = depth <= 8 && !signed ? Uint8Array : depth <= 16 ? (signed ? Int16Array : Uint16Array) : signed ? Int32Array : Uint32Array;
   const data = new Out(width * height * nc);
+  const budget = { packets: 0 };
   for (let t = 0; t < cs.tiles.length; t++) {
     const tile = cs.tiles[t];
     if (!tile || !tile.parts.length) continue;
-    const { cod, comps } = layoutTile(cs, t);
+    const { cod, comps } = layoutTile(cs, t, budget);
     readPackets(tile.parts.length === 1 ? tile.parts[0] : join(tile.parts).subarray(0, tile.parts.reduce((n, p) => n + p.length, 0)), cod, comps);
     const planes = comps.map((comp) => {
       for (const res of comp.res) for (const band of res.bands) for (const pr of band.precincts) for (const cb of pr.blocks) if (cb.segs.length) decodeBlock(cb, band, comp.st.style, comp.reversible);

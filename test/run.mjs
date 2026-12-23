@@ -219,9 +219,9 @@ if (has('emri_small.dcm')) {
       return [0xff, 0x52, len >> 8, len & 255, flags, order, layers >> 8, layers & 255, 0, levels, 2, 2, 0, 1, ...prec];
     };
     const qcd = [0xff, 0x5c, 0, 4, 0x40, 0x40];
-    const mkSot = (body) => {
+    const mkSot = (body, index = 0) => {
       const len = 14 + body.length;
-      return [0xff, 0x90, 0, 10, 0, 0, (len >>> 24) & 255, (len >>> 16) & 255, (len >>> 8) & 255, len & 255, 0, 1, 0xff, 0x93, ...body];
+      return [0xff, 0x90, 0, 10, index >> 8, index & 255, (len >>> 24) & 255, (len >>> 16) & 255, (len >>> 8) & 255, len & 255, 0, 1, 0xff, 0x93, ...body];
     };
     const j2kFails = (label, bytes, re) => {
       const t0 = performance.now();
@@ -281,6 +281,26 @@ if (has('emri_small.dcm')) {
     j2kFails('truncated style=1 QCD (0 steps)', [...soc, ...mkSiz(), ...mkCod(), 0xff, 0x5c, 0, 3, 0x41, ...mkSot([0x00])], /truncated quantization/i);
     j2kFails('truncated style=1 QCD (1 byte)', [...soc, ...mkSiz(), ...mkCod(), 0xff, 0x5c, 0, 4, 0x41, 0x40, ...mkSot([0x00])], /truncated quantization/i);
     j2kFails('truncated style=1 QCC (0 steps)', [...soc, ...mkSiz(), ...mkCod(), ...qcd, 0xff, 0x5d, 0, 4, 0, 0x41, ...mkSot([0x00])], /truncated quantization/i);
+
+    // Loop 3 Finding 1: cumulative packet budget across tiles rejects before allocating/packetOrder
+    {
+      // Tile 0 (1x1 -> 1,024 packets) and Tile 3 (32x32 -> 1,048,576 packets === MAX_PACKETS):
+      // each tile is individually within MAX_PACKETS, but cumulatively 1,049,600 > MAX_PACKETS.
+      const multiTile = new Uint8Array([
+        ...soc,
+        ...mkSiz({ tx0: 0, ty0: 0, x0: 31, y0: 31, x1: 64, y1: 64, tw: 32, th: 32 }),
+        ...mkCod({ flags: 1, layers: 1024, levels: 0, prec: [0x00] }),
+        ...qcd,
+        ...mkSot([0x00], 0),
+        ...mkSot([0x00], 3),
+      ]);
+      const t0 = performance.now();
+      let msg = 'no error';
+      try { decodeJpeg2000(multiTile); } catch (e) { msg = e.message; }
+      const dt = performance.now() - t0;
+      ok(msg === 'JPEG 2000: too many packets' && dt < 50,
+        `J2K cumulative multi-tile packet budget fails fast (${dt.toFixed(1)} ms): ${msg}`);
+    }
   }
 
   // Loop 2 Finding 2: pixels.js and series.js validate integer rows/cols and supported SamplesPerPixel
