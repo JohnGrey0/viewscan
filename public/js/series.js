@@ -53,7 +53,9 @@ export const MAX_FRAMES = 16384;
  */
 export function summarize(ds) {
   const rows = num(ds, '00280010'), cols = num(ds, '00280011');
-  if (!ds._pixel || !rows || !cols) return null;
+  if (!ds._pixel || !Number.isInteger(rows) || !Number.isInteger(cols) || rows < 1 || cols < 1) return null;
+  const spp = ds['00280002'] === undefined ? 1 : num(ds, '00280002', NaN);
+  if (spp !== 1 && spp !== 3 && spp !== 4) return null;
   const nFrames = ds['00280008'] === undefined ? 1 : num(ds, '00280008', NaN);
   if (!Number.isInteger(nFrames) || nFrames < 1 || nFrames > MAX_FRAMES) return null;
   const info = {
@@ -103,7 +105,7 @@ export function summarize(ds) {
 
   const base = {
     rows, cols,
-    spp: num(ds, '00280002', 1),
+    spp,
     photo: str(ds, '00280004', 'MONOCHROME2'),
     inst: num(ds, '00200013', 0),
     acq: num(ds, '00200012'),

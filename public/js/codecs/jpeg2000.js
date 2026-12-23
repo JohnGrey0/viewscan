@@ -20,7 +20,7 @@
 const u16 = (d, o) => (d[o] << 8) | d[o + 1];
 const u32 = (d, o) => d[o] * 16777216 + ((d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3]);
 /** ceil(a / 2^n), also right for negative a. */
-const ceilShift = (a, n) => (a + (1 << n) - 1) >> n;
+const ceilShift = (a, n) => Math.ceil(a / 2 ** n);
 const floorLog2 = (v) => 31 - Math.clz32(v);
 const no = (what) => { throw new Error(`JPEG 2000: ${what} is not supported`); };
 
@@ -49,6 +49,7 @@ function parseQuant(d, o, n) {
   const style = d[o] & 31, guard = d[o] >> 5, steps = [];
   if (style === 0) for (let i = 1; i < n; i++) steps.push({ exp: d[o + i] >> 3, mant: 0 });
   else for (let i = 1; i + 1 < n; i += 2) { const v = u16(d, o + i); steps.push({ exp: v >> 11, mant: v & 0x7ff }); }
+  if (style === 1 && !steps.length) throw new Error('JPEG 2000: truncated quantization segment');
   return { style, guard, steps };
 }
 /** One marker segment of the main header or of a tile-part header. */
@@ -68,7 +69,7 @@ function marker(cs, into, m, d, o, n) {
       }
       const x1 = u32(d, o + 2), y1 = u32(d, o + 6), x0 = u32(d, o + 10), y0 = u32(d, o + 14);
       const tw = u32(d, o + 18), th = u32(d, o + 22), tx0 = u32(d, o + 26), ty0 = u32(d, o + 30);
-      if (!(x1 > x0 && y1 > y0 && tw > 0 && th > 0 && x1 > tx0 && y1 > ty0)) throw new Error('JPEG 2000: invalid image or tile size');
+      if (!(x1 > x0 && y1 > y0 && tw > 0 && th > 0 && tx0 <= x0 && ty0 <= y0 && x0 < tx0 + tw && y0 < ty0 + th)) throw new Error('JPEG 2000: invalid image or tile size');
       cs.siz = { x1, y1, x0, y0, tw, th, tx0, ty0, comps };
       break;
     }
@@ -198,6 +199,7 @@ function layoutTile(cs, t) {
   const p = t % across, q = (t / across) | 0;
   const tx0 = Math.max(s.tx0 + p * s.tw, s.x0), ty0 = Math.max(s.ty0 + q * s.th, s.y0);
   const tx1 = Math.min(s.tx0 + (p + 1) * s.tw, s.x1), ty1 = Math.min(s.ty0 + (q + 1) * s.th, s.y1);
+  if (!(tx1 > tx0 && ty1 > ty0)) throw new Error('JPEG 2000: invalid image or tile size');
   const cod = tile.cod || cs.cod;
   if (cod.layers < 1 || cod.layers > MAX_LAYERS) throw new Error('JPEG 2000: invalid layer count');
   let totalPackets = 0;
@@ -208,33 +210,34 @@ function layoutTile(cs, t) {
     for (let r = 0; r <= NL; r++) {
       const dn = NL - r, [ppx, ppy] = st.sizes[r];
       const x0 = ceilShift(cx0, dn), y0 = ceilShift(cy0, dn), x1 = ceilShift(cx1, dn), y1 = ceilShift(cy1, dn);
-      const px0 = x0 >> ppx, py0 = y0 >> ppy;
+      const px0 = Math.floor(x0 / 2 ** ppx), py0 = Math.floor(y0 / 2 ** ppy);
       const npw = x1 > x0 ? ceilShift(x1, ppx) - px0 : 0, nph = y1 > y0 ? ceilShift(y1, ppy) - py0 : 0;
       totalPackets += npw * nph * cod.layers;
       if (totalPackets > MAX_PACKETS) throw new Error('JPEG 2000: too many packets');
       const nb = r === 0 ? NL : NL - r + 1; // how many times this band was split off
       const bands = BANDS[r === 0 ? 0 : 1].map((b, bi) => {
-        const half = nb > 0 ? 1 << (nb - 1) : 0;
+        const half = nb > 0 ? 2 ** (nb - 1) : 0;
         const bx0 = ceilShift(cx0 - half * b.xo, nb), by0 = ceilShift(cy0 - half * b.yo, nb), bx1 = ceilShift(cx1 - half * b.xo, nb), by1 = ceilShift(cy1 - half * b.yo, nb);
         const w = Math.max(0, bx1 - bx0), h = Math.max(0, by1 - by0);
         // quantization: how many bit-planes the band has, and the size of one step
         let step = qn.steps[r === 0 ? 0 : 1 + 3 * (r - 1) + bi];
-        if (qn.style === 1) step = { exp: qn.steps[0].exp - (r === 0 ? 0 : r - 1), mant: qn.steps[0].mant };
+        if (qn.style === 1) step = qn.steps[0] ? { exp: qn.steps[0].exp - (r === 0 ? 0 : r - 1), mant: qn.steps[0].mant } : null;
         if (!step) throw new Error('JPEG 2000: quantization steps are missing');
         const planes = qn.guard + step.exp - 1;
         if (planes > 30) no(`${planes} bit-planes`);
         const delta = qn.style === 0 ? 1 : 2 ** (sc.depth + GAIN[b.type] - step.exp) * (1 + step.mant / 2048);
         // precincts, each with its code-blocks
         const pbx = r === 0 ? ppx : ppx - 1, pby = r === 0 ? ppy : ppy - 1, cbw = Math.min(st.xcb, pbx), cbh = Math.min(st.ycb, pby);
+        const pbxS = 2 ** pbx, pbyS = 2 ** pby, cbwS = 2 ** cbw, cbhS = 2 ** cbh;
         const precincts = [];
         for (let j = 0; j < nph; j++) for (let i = 0; i < npw; i++) {
-          const ax0 = Math.max(bx0, (px0 + i) << pbx), ax1 = Math.min(bx1, (px0 + i + 1) << pbx);
-          const ay0 = Math.max(by0, (py0 + j) << pby), ay1 = Math.min(by1, (py0 + j + 1) << pby);
+          const ax0 = Math.max(bx0, (px0 + i) * pbxS), ax1 = Math.min(bx1, (px0 + i + 1) * pbxS);
+          const ay0 = Math.max(by0, (py0 + j) * pbyS), ay1 = Math.min(by1, (py0 + j + 1) * pbyS);
           const pr = { blocks: [], incl: null, zero: null };
           if (ax1 > ax0 && ay1 > ay0) {
-            const gx0 = ax0 >> cbw, gx1 = ceilShift(ax1, cbw), gy0 = ay0 >> cbh, gy1 = ceilShift(ay1, cbh);
+            const gx0 = Math.floor(ax0 / cbwS), gx1 = ceilShift(ax1, cbw), gy0 = Math.floor(ay0 / cbhS), gy1 = ceilShift(ay1, cbh);
             for (let gy = gy0; gy < gy1; gy++) for (let gx = gx0; gx < gx1; gx++) {
-              const kx0 = Math.max(ax0, gx << cbw), kx1 = Math.min(ax1, (gx + 1) << cbw), ky0 = Math.max(ay0, gy << cbh), ky1 = Math.min(ay1, (gy + 1) << cbh);
+              const kx0 = Math.max(ax0, gx * cbwS), kx1 = Math.min(ax1, (gx + 1) * cbwS), ky0 = Math.max(ay0, gy * cbhS), ky1 = Math.min(ay1, (gy + 1) * cbhS);
               pr.blocks.push({ x: kx0 - bx0, y: ky0 - by0, w: kx1 - kx0, h: ky1 - ky0, included: false, zero: 0, lblock: 3, passes: 0, segs: [] });
             }
             pr.incl = new TagTree(gx1 - gx0, gy1 - gy0);
@@ -247,9 +250,9 @@ function layoutTile(cs, t) {
       // where each precinct starts on the image grid (for the progression orders that go by position)
       const at = [];
       for (let j = 0; j < nph; j++) for (let i = 0; i < npw; i++) at.push([Math.max(ty0, ((py0 + j) * 2 ** (ppy + dn)) * sc.dy), Math.max(tx0, ((px0 + i) * 2 ** (ppx + dn)) * sc.dx)]);
-      res.push({ x0, y0, w: x1 - x0, h: y1 - y0, bands, at });
+      res.push({ x0, y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0), bands, at });
     }
-    return { st, res, x0: cx0, y0: cy0, w: cx1 - cx0, h: cy1 - cy0, reversible: st.reversible };
+    return { st, res, x0: cx0, y0: cy0, w: Math.max(0, cx1 - cx0), h: Math.max(0, cy1 - cy0), reversible: st.reversible };
   });
   return { cod, comps };
 }
@@ -529,6 +532,7 @@ function decodeBlock(cb, band, style, reversible) {
 const PAD = 6, K97 = 1.230174104914001, A97 = -1.586134342059924, B97 = -0.052980118572961, G97 = 0.882911075530934, D97 = 0.443506852043971;
 /** Puts one line back together in place: b[PAD .. PAD+n) holds low and high samples in turn; `odd` = the line starts on an odd coordinate. */
 function lift(b, n, odd, reversible) {
+  if (n <= 0) return;
   if (n === 1) { if (odd) b[PAD] = reversible ? Math.trunc(b[PAD] / 2) : b[PAD] / 2; return; }
   // mirror the line at both ends
   const per = 2 * (n - 1);
@@ -561,19 +565,21 @@ function synthesize(comp) {
       const Y = res.y0 + y;
       for (let x = 0; x < W; x++) {
         const X = res.x0 + x, s = src[(X & 1) + 2 * (Y & 1)];
-        out[y * W + x] = s.a[((Y >> 1) - s.y0) * s.w + (X >> 1) - s.x0];
+        out[y * W + x] = s.a[(Math.floor(Y / 2) - s.y0) * s.w + Math.floor(X / 2) - s.x0];
       }
     }
-    const b = new Float64Array(Math.max(W, H) + 2 * PAD);
-    for (let y = 0; y < H; y++) { // along the rows first, then down the columns
-      for (let x = 0; x < W; x++) b[PAD + x] = out[y * W + x];
-      lift(b, W, res.x0 & 1, comp.reversible);
-      for (let x = 0; x < W; x++) out[y * W + x] = b[PAD + x];
-    }
-    for (let x = 0; x < W; x++) {
-      for (let y = 0; y < H; y++) b[PAD + y] = out[y * W + x];
-      lift(b, H, res.y0 & 1, comp.reversible);
-      for (let y = 0; y < H; y++) out[y * W + x] = b[PAD + y];
+    if (W > 0 && H > 0) {
+      const b = new Float64Array(Math.max(W, H) + 2 * PAD);
+      for (let y = 0; y < H; y++) { // along the rows first, then down the columns
+        for (let x = 0; x < W; x++) b[PAD + x] = out[y * W + x];
+        lift(b, W, res.x0 & 1, comp.reversible);
+        for (let x = 0; x < W; x++) out[y * W + x] = b[PAD + x];
+      }
+      for (let x = 0; x < W; x++) {
+        for (let y = 0; y < H; y++) b[PAD + y] = out[y * W + x];
+        lift(b, H, res.y0 & 1, comp.reversible);
+        for (let y = 0; y < H; y++) out[y * W + x] = b[PAD + y];
+      }
     }
     cur = { a: out, w: W, x0: res.x0, y0: res.y0 };
   }

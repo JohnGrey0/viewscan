@@ -81,7 +81,7 @@ export async function decodeFrame(ds, f = 0, opts = {}) {
   const px = ds._pixel;
   if (!px) throw new Error('File has no pixel data');
   const rows = num(ds, '00280010'), cols = num(ds, '00280011');
-  const spp = num(ds, '00280002', 1);
+  const spp = ds['00280002'] === undefined ? 1 : num(ds, '00280002', NaN);
   const bitsAlloc = num(ds, '00280100', 16);
   const rawBitsStored = num(ds, '00280101', bitsAlloc);
   const bitsStored = Math.min(Math.floor(rawBitsStored), bitsAlloc);
@@ -93,7 +93,8 @@ export async function decodeFrame(ds, f = 0, opts = {}) {
   const ts = ds._ts;
   const npx = rows * cols;
 
-  if (!(rows > 0 && cols > 0)) throw new Error('The file does not say how big the image is');
+  if (!(Number.isInteger(rows) && Number.isInteger(cols) && rows > 0 && cols > 0)) throw new Error('The file does not say how big the image is');
+  if (spp !== 1 && spp !== 3 && spp !== 4) throw new UnsupportedError(`Unsupported SamplesPerPixel (${spp})`);
   if (!Number.isInteger(nFrames) || nFrames < 1 || nFrames > MAX_FRAMES) throw new Error(`Invalid number of frames (${nFrames})`);
   if (!Number.isInteger(f) || f < 0 || f >= nFrames) throw new Error(`Frame index out of range (${f})`);
   const fi = frameInfo(ds, f);

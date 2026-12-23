@@ -206,13 +206,13 @@ if (has('emri_small.dcm')) {
   // Finding 2: JPEG 2000 SIZ/COD/COC/layers/packets/header bounds
   {
     const soc = [0xff, 0x4f];
-    const mkSiz = ({ x0 = 0, y0 = 0, x1 = 8, y1 = 8, tw = 8, th = 8, nc = 1, dx = 1, dy = 1 } = {}) => {
+    const mkSiz = ({ x0 = 0, y0 = 0, x1 = 8, y1 = 8, tw = 8, th = 8, tx0 = 0, ty0 = 0, nc = 1, dx = 1, dy = 1 } = {}) => {
       const comps = [];
       for (let i = 0; i < nc; i++) comps.push(7, dx, dy);
       const len = 38 + nc * 3;
       const u32b = (v) => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
       return [0xff, 0x51, len >> 8, len & 255, 0, 0, ...u32b(x1), ...u32b(y1), ...u32b(x0), ...u32b(y0),
-        ...u32b(tw), ...u32b(th), 0, 0, 0, 0, 0, 0, 0, 0, nc >> 8, nc & 255, ...comps];
+        ...u32b(tw), ...u32b(th), ...u32b(tx0), ...u32b(ty0), nc >> 8, nc & 255, ...comps];
     };
     const mkCod = ({ flags = 0, order = 0, layers = 1, levels = 0, prec = [] } = {}) => {
       const len = 12 + prec.length;
@@ -250,6 +250,82 @@ if (has('emri_small.dcm')) {
     j2kFails('packet body length past data.length', [
       ...soc, ...mkSiz(), ...mkCod(), ...qcd, ...mkSot([0xe7]),
     ], /invalid packet header/i);
+
+    // Loop 2 Finding 1: SIZ tile origin invariants (ITU-T T.800 Table A-9)
+    j2kFails('tx0 > x0', [...soc, ...mkSiz({ x0: 0, x1: 16, tx0: 8, tw: 8 }), ...mkCod(), ...qcd, ...mkSot([0x00])], /image or tile size/i);
+    j2kFails('ty0 > y0', [...soc, ...mkSiz({ y0: 0, y1: 16, ty0: 8, th: 8 }), ...mkCod(), ...qcd, ...mkSot([0x00])], /image or tile size/i);
+    j2kFails('x0 >= tx0 + tw', [...soc, ...mkSiz({ tx0: 0, tw: 8, x0: 8, x1: 16 }), ...mkCod(), ...qcd, ...mkSot([0x00])], /image or tile size/i);
+    j2kFails('y0 >= ty0 + th', [...soc, ...mkSiz({ ty0: 0, th: 8, y0: 8, y1: 16 }), ...mkCod(), ...qcd, ...mkSot([0x00])], /image or tile size/i);
+    const rOff = decodeJpeg2000(new Uint8Array([
+      ...soc, ...mkSiz({ tx0: 0, ty0: 0, x0: 4, y0: 4, x1: 12, y1: 12, tw: 8, th: 8 }), ...mkCod(), ...qcd, ...mkSot([0x00]),
+    ]), 64);
+    ok(rOff.width === 8 && rOff.height === 8 && rOff.data.length === 64, 'J2K valid offset tile origin (tx0 <= x0 < tx0 + tw) decodes cleanly');
+
+    // Loop 2 Finding 3: float64-safe shift arithmetic for levels = 32 and coordinates crossing 2^31
+    const qcd32 = [0xff, 0x5c, 0, 3 + 97, 0x40, ...new Array(97).fill(0x40)];
+    const rLvl32 = decodeJpeg2000(new Uint8Array([
+      ...soc, ...mkSiz({ x0: 0, y0: 0, x1: 8, y1: 8, tw: 8, th: 8 }), ...mkCod({ levels: 32 }), ...qcd32, ...mkSot([0x00]),
+    ]), 64);
+    ok(rLvl32.width === 8 && rLvl32.height === 8 && rLvl32.data.length === 64,
+      'J2K levels = 32 decodes without 32-bit shift wrap');
+    const qcd2 = [0xff, 0x5c, 0, 3 + 7, 0x40, ...new Array(7).fill(0x40)];
+    const rHighCoord = decodeJpeg2000(new Uint8Array([
+      ...soc,
+      ...mkSiz({ tx0: 0x7ffffffc, ty0: 0x7ffffffc, x0: 0x7ffffffc, y0: 0x7ffffffc, x1: 0x80000004, y1: 0x80000004, tw: 8, th: 8 }),
+      ...mkCod({ levels: 2 }), ...qcd2, ...mkSot([0x00]),
+    ]), 64);
+    ok(rHighCoord.width === 8 && rHighCoord.height === 8 && rHighCoord.data.length === 64,
+      'J2K coordinates crossing 2^31 decode cleanly without negative wrap');
+
+    // Loop 2 Finding 4: truncated scalar-derived (style === 1) QCD / QCC rejected cleanly
+    j2kFails('truncated style=1 QCD (0 steps)', [...soc, ...mkSiz(), ...mkCod(), 0xff, 0x5c, 0, 3, 0x41, ...mkSot([0x00])], /truncated quantization/i);
+    j2kFails('truncated style=1 QCD (1 byte)', [...soc, ...mkSiz(), ...mkCod(), 0xff, 0x5c, 0, 4, 0x41, 0x40, ...mkSot([0x00])], /truncated quantization/i);
+    j2kFails('truncated style=1 QCC (0 steps)', [...soc, ...mkSiz(), ...mkCod(), ...qcd, 0xff, 0x5d, 0, 4, 0, 0x41, ...mkSot([0x00])], /truncated quantization/i);
+  }
+
+  // Loop 2 Finding 2: pixels.js and series.js validate integer rows/cols and supported SamplesPerPixel
+  {
+    const mkRawDcm = (spp, rows, cols, vr = 'US') => {
+      const enc = (v) => {
+        if (vr === 'FL') { const b = Buffer.alloc(4); b.writeFloatLE(v); return b; }
+        if (vr === 'SS') { const b = Buffer.alloc(2); b.writeInt16LE(v); return b; }
+        return us(v);
+      };
+      return Buffer.concat([
+        pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'),
+        el(0x28, 2, vr, enc(spp)), el(0x28, 0x10, vr, enc(rows)), el(0x28, 0x11, vr, enc(cols)),
+        el(0x28, 0x100, 'US', us(8)), el(0x7fe0, 0x10, 'OB', Buffer.alloc(16)),
+      ]);
+    };
+    for (const badSpp of [0, 2, 5]) {
+      const ds = await readDicom(new Uint8Array(mkRawDcm(badSpp, 2, 2)));
+      let err = null;
+      try { await decodeFrame(ds, 0); } catch (e) { err = e; }
+      ok(summarize(ds) === null && err instanceof UnsupportedError && /Unsupported SamplesPerPixel/i.test(err.message),
+        `SamplesPerPixel=${badSpp} rejected in summarize() and decodeFrame(): ${err?.message}`);
+    }
+    const dsNegSpp = await readDicom(new Uint8Array(mkRawDcm(-1, 2, 2, 'SS')));
+    let errNegSpp = null;
+    try { await decodeFrame(dsNegSpp, 0); } catch (e) { errNegSpp = e; }
+    ok(summarize(dsNegSpp) === null && errNegSpp instanceof UnsupportedError && /Unsupported SamplesPerPixel/i.test(errNegSpp.message),
+      `SamplesPerPixel=-1 rejected before MAX_SAMPLES: ${errNegSpp?.message}`);
+
+    const dsFracDims = await readDicom(new Uint8Array(mkRawDcm(1, 2.5, 2, 'FL')));
+    let errFrac = '';
+    try { await decodeFrame(dsFracDims, 0); } catch (e) { errFrac = e.message; }
+    ok(summarize(dsFracDims) === null && /how big the image is/i.test(errFrac),
+      `non-integer Rows/Cols rejected in summarize() and decodeFrame(): ${errFrac}`);
+
+    const dsNegDims = await readDicom(new Uint8Array(mkRawDcm(1, -2, 2, 'SS')));
+    let errNegDim = '';
+    try { await decodeFrame(dsNegDims, 0); } catch (e) { errNegDim = e.message; }
+    ok(summarize(dsNegDims) === null && /how big the image is/i.test(errNegDim),
+      `negative Rows/Cols rejected in summarize() and decodeFrame(): ${errNegDim}`);
+
+    const dsRgba = await readDicom(new Uint8Array(mkRawDcm(4, 2, 2)));
+    const frRgba = await decodeFrame(dsRgba, 0);
+    ok(summarize(dsRgba)?.frames[0]?.spp === 4 && frRgba.color && frRgba.data.length === 16,
+      'SamplesPerPixel=4 remains supported in summarize() and decodeFrame()');
   }
 
   // Finding 3: organize() preserves multi-echo sibling stacks in the same series, while still deduplicating re-exports
