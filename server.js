@@ -64,20 +64,56 @@ async function walk(dir, out) {
   }
 }
 
+const writeLocks = new Map();
+async function writeFileAtomic(file, data) {
+  const prev = writeLocks.get(file) || Promise.resolve();
+  const run = prev.catch(() => {}).then(async () => {
+    const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+    try {
+      await fsp.writeFile(tmp, data);
+      await fsp.rename(tmp, file);
+    } catch (err) {
+      await fsp.unlink(tmp).catch(() => {});
+      throw err;
+    }
+  });
+  writeLocks.set(file, run);
+  try {
+    await run;
+  } finally {
+    if (writeLocks.get(file) === run) writeLocks.delete(file);
+  }
+}
+
+async function checkCacheWritable() {
+  try {
+    await fsp.mkdir(CACHE_DIR, { recursive: true });
+    await fsp.access(CACHE_DIR, fs.constants.W_OK);
+  } catch (err) {
+    if (err && err.code === 'EACCES') {
+      console.warn(`Warning: cache directory ${CACHE_DIR} is not writable (EACCES). Header index and "Fix brain" saves will fail until permissions are fixed (e.g., chown -R node:node ${CACHE_DIR} or recreate the viewscan-cache volume).`);
+    } else {
+      console.warn(`Warning: cache directory ${CACHE_DIR} is not writable (${err.message}).`);
+    }
+  }
+}
+
 async function headerOf(file, size) {
   const fh = await fsp.open(file, 'r');
   try {
     const len = Math.min(size, HEAD_BYTES);
     const buf = Buffer.allocUnsafe(len);
-    await fh.read(buf, 0, len, 0);
+    const { bytesRead: firstRead } = await fh.read(buf, 0, len, 0);
+    const head = buf.subarray(0, firstRead);
     const isDcm = /\.(dcm|dicom|ima)$/i.test(file);
-    const magic = len >= 132 && buf.toString('latin1', 128, 132) === 'DICM';
+    const magic = firstRead >= 132 && head.toString('latin1', 128, 132) === 'DICM';
     if (!magic && !isDcm) return null;
-    let ds = await readDicom(new Uint8Array(buf.buffer, buf.byteOffset, len), { stopAtPixel: true, partial: true });
+    let ds = await readDicom(new Uint8Array(head.buffer, head.byteOffset, firstRead), { stopAtPixel: true, partial: firstRead < size });
     // Header longer than the head we read (enhanced multi-frame files can carry megabytes of
     // per-frame data): read 16 times more each round instead of the whole file at once,
     // since the rest is pixel data that can run to gigabytes.
-    for (let have = len; ds._truncated && size > have;) {
+    for (let have = firstRead; ds._truncated && size > have;) {
+      if (firstRead < len) break; // short read on initial head: file shrank while reading
       have = Math.min(size, have * 16);
       const more = Buffer.allocUnsafe(have);
       const { bytesRead } = await fh.read(more, 0, have, 0);
@@ -153,8 +189,7 @@ async function buildIndex() {
   // down. Written to a side file and renamed, so a crash mid-write leaves the old index whole.
   try {
     await fsp.mkdir(CACHE_DIR, { recursive: true });
-    await fsp.writeFile(CACHE_FILE + '.tmp', JSON.stringify({ version: CACHE_VERSION, files: fresh }));
-    await fsp.rename(CACHE_FILE + '.tmp', CACHE_FILE);
+    await writeFileAtomic(CACHE_FILE, JSON.stringify({ version: CACHE_VERSION, files: fresh }));
   } catch (err) {
     console.error(`Could not save the header index in ${CACHE_DIR}: ${err.message}`);
   }
@@ -264,8 +299,7 @@ const server = http.createServer(async (req, res) => {
       try { marks = JSON.parse(body.toString('utf8')); } catch { return send(res, 400, 'Invalid JSON'); }
       if (!validFixMarks(marks)) return send(res, 400, 'Not a set of marks');
       await fsp.mkdir(FIX_DIR, { recursive: true });
-      await fsp.writeFile(file + '.tmp', body);
-      await fsp.rename(file + '.tmp', file);
+      await writeFileAtomic(file, body);
       return send(res, 200, 'saved', { 'Content-Type': 'text/plain' });
     }
 
@@ -309,5 +343,6 @@ server.on('error', (err) => {
 });
 server.listen(PORT, HOST, () => {
   console.log(`Viewscan → http://localhost:${PORT}  (scans: ${SCANS_DIR}${BASIC_AUTH ? ', login on' : ''})`);
+  checkCacheWritable();
   startIndex();
 });

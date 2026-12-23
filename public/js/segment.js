@@ -59,66 +59,127 @@ export async function ownModels() {
   } catch { /* none */ }
   return Object.values(OWN);
 }
+const abortErr = () => Object.assign(new Error('Build canceled'), { name: 'AbortError' });
+
+/** Attach a caller (with optional AbortSignal) to a shared ref-counted job entry. */
+function joinJob(entry, signal) {
+  if (signal?.aborted) return Promise.reject(abortErr());
+  entry.waiters++;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      entry.waiters--;
+      if (entry.waiters <= 0 && !entry.settled) {
+        entry.canceled = true;
+        entry.cancel?.();
+      }
+      reject(abortErr());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    entry.job.then((val) => {
+      if (done) return;
+      done = true;
+      entry.waiters--;
+      signal?.removeEventListener('abort', onAbort);
+      resolve(val);
+    }, (err) => {
+      if (done) return;
+      done = true;
+      entry.waiters--;
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+  });
+}
+
 let aiLine = Promise.resolve(); // one network at a time: they share one graphics card
-export function brainModel(vol, key, onProgress = () => {}, others = []) {
+export function brainModel(vol, key, onProgress = () => {}, others = [], signal = null) {
+  if (signal?.aborted) return Promise.reject(abortErr());
   const kept = vol.ai || (vol.ai = new Map()), model = key;
   const plain = (v) => ({ nx: v.nx, ny: v.ny, nz: v.nz, data: v.data, origin: v.origin, dx: v.dx, dy: v.dy, dz: v.dz });
   if (others.length) key = model + '+study'; // a study model with the other series: kept apart from its answer for this series alone
   if (!kept.has(key)) {
     const turn = aiLine;
-    const job = turn.then(() => new Promise((resolve, reject) => {
+    const entry = { waiters: 0, canceled: false, settled: false, cancel: null, report: onProgress, job: null };
+    entry.job = turn.then(() => new Promise((resolve, reject) => {
+      if (entry.canceled) { entry.settled = true; return reject(abortErr()); }
       const w = new Worker(new URL('./aiworker.js', import.meta.url), { type: 'module' });
+      entry.cancel = () => {
+        if (entry.settled) return;
+        entry.settled = true;
+        w.terminate();
+        reject(abortErr());
+      };
       w.onmessage = (ev) => {
         const m = ev.data;
-        if (m.type === 'progress') return job.report && job.report(m.p, m.text);
+        if (m.type === 'progress') return entry.report && entry.report(m.p, m.text);
+        if (entry.settled) return;
+        entry.settled = true;
         w.terminate();
         if (m.type === 'done') resolve({ ...m.result, key: model, cereb: OWN[model] ? OWN[model].cerebellum : m.result.classes === 18 ? [5, 6] : null }); else reject(new Error(m.error));
       };
-      w.onerror = (e) => { w.terminate(); reject(new Error(e.message || 'The brain model stopped unexpectedly')); };
+      w.onerror = (e) => {
+        if (entry.settled) return;
+        entry.settled = true;
+        w.terminate();
+        reject(new Error(e.message || 'The brain model stopped unexpectedly'));
+      };
       w.postMessage({ model, def: OWN[model], vol: plain(vol), others: others.map(plain) });
     }));
-    aiLine = job.catch(() => {});
-    job.catch(() => kept.delete(key)); // a failed run may be tried again
-    kept.set(key, job);
+    aiLine = entry.job.catch(() => {});
+    entry.job.catch(() => { if (kept.get(key) === entry) kept.delete(key); }); // a failed or aborted run may be tried again
+    kept.set(key, entry);
   }
-  const job = kept.get(key);
-  job.report = onProgress;
-  return job;
+  const entry = kept.get(key);
+  entry.report = onProgress;
+  return joinJob(entry, signal);
 }
 /**
  * The model's answer for a scan, sharpened with its answers for the other series of
  * the same study (see mergeAnswers in brainnet.js). `others` are the other series'
  * volumes; with none this is just brainModel(). Kept per scan and model.
  */
-export function brainAnswer(vol, key, onProgress = () => {}, others = []) {
-  if (!others.length) return brainModel(vol, key, onProgress);
-  if (OWN[key] && OWN[key].inputs > 1) return brainModel(vol, key, onProgress, others); // a study model takes the series in itself
+export function brainAnswer(vol, key, onProgress = () => {}, others = [], signal = null) {
+  if (signal?.aborted) return Promise.reject(abortErr());
+  if (!others.length) return brainModel(vol, key, onProgress, [], signal);
+  if (OWN[key] && OWN[key].inputs > 1) return brainModel(vol, key, onProgress, others, signal); // a study model takes the series in itself
   const kept = vol.aiStudy || (vol.aiStudy = new Map());
   if (!kept.has(key)) {
     const n = others.length + 1, geo = (v) => ({ nx: v.nx, ny: v.ny, nz: v.nz, origin: v.origin, dx: v.dx, dy: v.dy, dz: v.dz });
-    const job = (async () => {
-      const base = await brainModel(vol, key, (p, text) => job.report && job.report(p / n, text));
+    const ctl = new AbortController();
+    const entry = { waiters: 0, canceled: false, settled: false, cancel: () => ctl.abort(), report: onProgress, job: null };
+    entry.job = (async () => {
+      const base = await brainModel(vol, key, (p, text) => entry.report && entry.report(p / n, text), [], ctl.signal);
+      if (ctl.signal.aborted) throw abortErr();
       const got = [];
       for (const [i, o] of others.entries()) {
-        try { const a = await brainModel(o, key, (p, text) => job.report && job.report((i + 1 + p) / n, `Series ${i + 2} of ${n} of this study: ${text}`)); got.push({ prob: a.prob, c0: a.c0, geo: geo(o) }); }
-        catch { /* a series the model cannot read is left out */ }
+        if (ctl.signal.aborted) throw abortErr();
+        try { const a = await brainModel(o, key, (p, text) => entry.report && entry.report((i + 1 + p) / n, `Series ${i + 2} of ${n} of this study: ${text}`), [], ctl.signal); got.push({ prob: a.prob, c0: a.c0, geo: geo(o) }); }
+        catch (err) { if (ctl.signal.aborted || err?.name === 'AbortError') throw abortErr(); /* a series the model cannot read is left out */ }
       }
       if (!got.length) return base;
-      job.report && job.report(0.99, 'Putting the answers for all series together…');
+      if (ctl.signal.aborted) throw abortErr();
+      entry.report && entry.report(0.99, 'Putting the answers for all series together…');
       const merged = await new Promise((resolve, reject) => {
+        if (ctl.signal.aborted) return reject(abortErr());
         const w = new Worker(new URL('./aiworker.js', import.meta.url), { type: 'module' });
-        w.onmessage = (ev) => { w.terminate(); if (ev.data.type === 'done') resolve(ev.data.result); else reject(new Error(ev.data.error)); };
-        w.onerror = (e) => { w.terminate(); reject(new Error(e.message || 'Merging stopped unexpectedly')); };
+        const onAbort = () => { w.terminate(); reject(abortErr()); };
+        ctl.signal.addEventListener('abort', onAbort, { once: true });
+        const cleanup = () => ctl.signal.removeEventListener('abort', onAbort);
+        w.onmessage = (ev) => { cleanup(); w.terminate(); if (ev.data.type === 'done') resolve(ev.data.result); else reject(new Error(ev.data.error)); };
+        w.onerror = (e) => { cleanup(); w.terminate(); reject(new Error(e.message || 'Merging stopped unexpectedly')); };
         w.postMessage({ merge: { base: { prob: base.prob, c0: base.c0, geo: geo(vol) }, others: got } });
       });
       return { ...base, prob: merged.prob, study: { used: merged.used + 1, of: n } };
-    })();
-    job.catch(() => kept.delete(key));
-    kept.set(key, job);
+    })().finally(() => { entry.settled = true; });
+    entry.job.catch(() => { if (kept.get(key) === entry) kept.delete(key); });
+    kept.set(key, entry);
   }
-  const job = kept.get(key);
-  job.report = onProgress;
-  return job;
+  const entry = kept.get(key);
+  entry.report = onProgress;
+  return joinJob(entry, signal);
 }
 
 /** True once a graphics device good enough for the brain models has actually been opened. */
@@ -149,7 +210,6 @@ export function buildModels(vol, optsIn, onProgress) {
   const { others, fix, signal, ...opts } = optsIn; // other series of the study (volumes), marks made by hand, and optional AbortSignal: used here, not sent to every worker
   const t0 = performance.now();
   const workers = [];
-  const abortErr = () => Object.assign(new Error('Build canceled'), { name: 'AbortError' });
   const stop = () => { for (const w of workers) w.terminate(); workers.length = 0; };
   if (signal?.aborted) return Promise.reject(abortErr());
   const checkAbort = () => { if (signal?.aborted) throw abortErr(); };
@@ -189,8 +249,11 @@ export function buildModels(vol, optsIn, onProgress) {
     let ai = null, aiNote = '';
     const wantModel = opts.modality === 'MR' && opts.targets.includes('brain') && opts.mr && opts.mr.model && opts.mr.model !== 'classic';
     if (wantModel) {
-      try { ai = await brainAnswer(vol, opts.mr.model, (p, text) => onProgress(p * 0.3, text), opts.mr.study ? others || [] : []); }
-      catch (err) { aiNote = `The AI brain model could not run (${err.message}); the classic method was used instead.`; }
+      try { ai = await brainAnswer(vol, opts.mr.model, (p, text) => onProgress(p * 0.3, text), opts.mr.study ? others || [] : [], signal); }
+      catch (err) {
+        if (signal?.aborted || err?.name === 'AbortError') throw abortErr();
+        aiNote = `The AI brain model could not run (${err.message}); the classic method was used instead.`;
+      }
     }
     checkAbort();
     const segOpts = ai ? { ...opts, ai: { labels: ai.labels, prob: ai.prob, c0: ai.c0, axes: ai.axes, classes: ai.classes, key: ai.key, cereb: ai.cereb } } : opts;

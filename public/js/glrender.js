@@ -203,6 +203,7 @@ export class GLRenderer {
   supports(vol) { return Math.max(vol.nx, vol.ny, vol.nz) <= this.maxTex; }
 
   setVolume(vol) {
+    if (this.gl.isContextLost()) return;
     if (this.vol === vol) return;
     const gl = this.gl;
     if (this.volTex) { gl.deleteTexture(this.volTex); this.volTex = null; }
@@ -222,6 +223,7 @@ export class GLRenderer {
 
   /** Segmentation overlay: { data: Uint8Array bitmask, dims:[x,y,z], w2i: Float32Array(16), version } or null. */
   setLabels(lab) {
+    if (this.gl.isContextLost()) return;
     const gl = this.gl;
     if (!lab) {
       if (this.labTex) { gl.deleteTexture(this.labTex); this.labTex = null; }
@@ -242,6 +244,7 @@ export class GLRenderer {
 
   /** Marks made by hand (fixes.js): { data: Uint8Array, dims, version } on the volume's own grid, or null. */
   setFix(fix) {
+    if (this.gl.isContextLost()) return;
     const gl = this.gl;
     if (!fix) {
       if (this.fixTex) { gl.deleteTexture(this.fixTex); this.fixTex = null; }
@@ -291,6 +294,7 @@ export class GLRenderer {
    * @param p { center, u, v, n (world; u,v are per-pixel steps), wc, ww, invert, slab (mm), slabMode, labelColors }
    */
   drawSlice(ctx, w, h, p) {
+    if (this.gl.isContextLost() || !this.vol) return;
     const gl = this.gl, pr = this.prog('slice');
     this.begin(w, h);
     this.bindVolume(pr);
@@ -325,6 +329,7 @@ export class GLRenderer {
    * opts: { mode: 'mip'|'surface', iso, wc, ww, color, quality (0..1 resolution scale) }
    */
   drawRaycast(ctx, w, h, cam, opts) {
+    if (this.gl.isContextLost() || !this.vol) return;
     const gl = this.gl, pr = this.prog('ray');
     const q = opts.quality || 1;
     const rw = Math.max(8, Math.round(w * q)), rh = Math.max(8, Math.round(h * q));
@@ -380,6 +385,7 @@ export class GLRenderer {
 
   /** Draw surface meshes: [{ mesh:{positions,normals,indices}, color:[r,g,b], opacity }] */
   drawMeshes(ctx, w, h, cam, items, radius, clip) {
+    if (this.gl.isContextLost()) return;
     const gl = this.gl;
     if (!this.progs.mesh) this.progs.mesh = program(gl, VS_MESH, FS_MESH);
     const pr = this.progs.mesh, u = pr.u;

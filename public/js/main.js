@@ -1263,6 +1263,11 @@ async function combineScans(baseStack, list) {
       stack.accept(k, { data: result.data.subarray(k * size, (k + 1) * size), rows: result.ny, cols: result.nx, min: lo, max: hi, unit: baseStack.unit || '', wc: d0?.wc, ww: d0?.ww, ...st.frames[k] });
     }
     stack.started = true; stack.done = true; stack.promise = Promise.resolve(stack);
+    const prevStack = app.stacks.get(stack.key);
+    if (prevStack && prevStack !== stack) {
+      pool.cancel((t) => t.stack === prevStack.uid);
+      freeStackMeshes(prevStack);
+    }
     app.stacks.set(stack.key, stack);
     thumbs.delete(stack.key);
     const moved = result.moves.slice(1).filter((m) => m.moved).length;
@@ -1521,7 +1526,7 @@ function chooseCompare(tile, asDefault) {
   stack.preview = null;
   closeCompare(tile);
   if (app.volume === vol) {
-    setMethod(how, v.ai || AI_DEFAULT, asDefault);
+    setMethod(how, how === 'classic' ? null : (v.ai || AI_DEFAULT), false);
     if (how === 'classic') applyMr(raw, false);
     renderModels();
     setR3('show', 'models');
@@ -1535,7 +1540,7 @@ function chooseCompare(tile, asDefault) {
 }
 /** Add versions to the grid and start building them. */
 function addCompare(variants) {
-  const vol = cmp.vol, stack = vol.stack, run = cmp.run, name = kindName(stack), grid = $('#cmp-grid');
+  const vol = cmp.vol, stack = vol.stack, run = cmp.run, name = kindName(stack), sort = SHAPE_NAME[scanShape(stack)] || SHAPE_NAME.fine, grid = $('#cmp-grid');
   const tried = stack.triedVariants || (stack.triedVariants = new Set());
   let first = null;
   for (const variant of variants) {
@@ -1543,9 +1548,11 @@ function addCompare(variants) {
     cmp.keys.add(variantKey(variant));
     const sec = cmp.sec[variant.model ? 'ai' : 'classic'];
     const canvas = h('canvas', {}), status = h('div', { class: 'cmp-status' }, 'Waiting…'), why = variantWhy(variant);
-    const tile = { variant, canvas, ctx: canvas.getContext('2d'), status, item: null, result: null };
+    const tile = { variant, canvas, ctx: canvas.getContext('2d'), status, item: null, result: null, solo: false };
+    const isAi = !!variant.model && variant.model !== 'classic';
+    const defTarget = isAi ? sort : `${name} scans`;
     const use = h('button', { class: 'btn primary', disabled: '', onclick: () => chooseCompare(tile, false) }, 'Use this one');
-    const def = h('button', { class: 'btn', disabled: '', title: `Use it here, and start every ${name} scan with these settings from now on. “Back to automatic” in the fine-tuning panel undoes it for one series; “Forget my default” removes it.`, onclick: () => chooseCompare(tile, true) }, `Use, and make my default for ${name} scans`);
+    const def = h('button', { class: 'btn', disabled: '', title: `Use it here, and start ${isAi ? '' : 'every '}${defTarget} with these settings from now on. “Back to automatic” in the fine-tuning panel undoes it for one series; “Forget ${isAi ? 'it' : 'my default'}” removes it.`, onclick: () => chooseCompare(tile, true) }, `Use, and make my default for ${defTarget}`);
     tile.buttons = [use, def];
     tile.el = h('div', { class: 'cmp-tile' }, h('div', { class: 'cmp-view' }, canvas, status), h('div', { class: 'cmp-name', title: variant.label }, variant.label), h('div', { class: 'cmp-why', title: why }, why), h('div', { class: 'cmp-actions' }, use, def));
     sec.grid.append(tile.el);
@@ -1565,10 +1572,10 @@ function addCompare(variants) {
   // more by itself, with all the threads.
   const cores = navigator.hardwareConcurrency || 4;
   const THREADS = Math.max(1, cores > 8 ? cores - 4 : cores - 1), PER = Math.min(THREADS, 4);
-  const need = (v) => (v.solo ? THREADS : Math.min(THREADS, (v.voxel && v.voxel < 1 ? 2 : 1) * PER));
+  const need = (t) => (t.solo ? THREADS : Math.min(THREADS, (t.variant.voxel && t.variant.voxel < 1 ? 2 : 1) * PER));
   const BUDGET = 8e9 * Math.max(1, Math.min(4, cores / 8));
   const mm3 = vol.nx * vol.ny * vol.nz * vol.spacing[0] * vol.spacing[1] * vol.spacing[2];
-  const cost = (v) => (v.solo ? BUDGET : mm3 / (v.voxel || Number($('#seg-detail').value)) ** 3 * 4 * 28);
+  const cost = (t) => (t.solo ? BUDGET : mm3 / (t.variant.voxel || Number($('#seg-detail').value)) ** 3 * 4 * 28);
   const prog = () => {
     const n = cmp.tiles.length;
     $('#cmp-progress').textContent = cmp.done < n ? `${cmp.done} of ${n} ready…` : `All ${n} ready. Drag any picture to turn them all; scroll for more.`;
@@ -1592,7 +1599,7 @@ function addCompare(variants) {
       opts.finish = { ...CMP_FINISH[v.finish || 'clean'].values };
       if (v.voxel) opts.voxel = v.voxel;
       // a build that never answers (its worker died without a word) must not hold up the rest
-      const result = await buildModels(vol, { ...opts, alone: need(v) < 2, helpers: need(v) - 1, signal: tileCtl.signal }, (p, text) => { if (run === cmp.run) tile.status.textContent = text; });
+      const result = await buildModels(vol, { ...opts, alone: need(tile) < 2, helpers: need(tile) - 1, signal: tileCtl.signal }, (p, text) => { if (run === cmp.run) tile.status.textContent = text; });
       if (run !== cmp.run) return;
       tile.result = result; tile.item = result.items[0];
       if (!tile.item.mesh) tile.status.textContent = tile.item.note || 'Nothing found with these settings';
@@ -1612,7 +1619,7 @@ function addCompare(variants) {
       if (run !== cmp.run || (parentSig?.aborted && !timedOut)) return;
       console.warn(timedOut ? new Error('timed out') : err);
       // most likely the browser ran short of memory with several builds going: try once more, by itself
-      if (!v.solo) { v.solo = true; tile.status.textContent = 'Waiting to try again…'; cmp.queue.push(tile); cmp.done--; }
+      if (!tile.solo) { tile.solo = true; tile.status.textContent = 'Waiting to try again…'; cmp.queue.push(tile); cmp.done--; }
       else tile.status.textContent = 'Could not build this one';
     } finally {
       clearTimeout(timer);
@@ -1623,7 +1630,7 @@ function addCompare(variants) {
   const pump = () => {
     if (run !== cmp.run) return;
     while (cmp.queue.length) {
-      const v = cmp.queue[0].variant, c = cost(v), n = need(v);
+      const nextTile = cmp.queue[0], c = cost(nextTile), n = need(nextTile);
       if (cmp.busy && (cmp.used + n > THREADS || cmp.load + c > BUDGET)) break;
       const tile = cmp.queue.shift();
       cmp.busy++; cmp.used += n; cmp.load += c;
@@ -2061,6 +2068,7 @@ function init() {
   });
 
   window.addEventListener('keydown', (e) => {
+    if (!$('#compare').hidden) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && app.mode === '3d' && app.tool === 'fix' && !e.target.matches('input, select, textarea')) { fixUndo(); e.preventDefault(); return; }
     if (e.target.matches('input, select, textarea') || e.ctrlKey || e.metaKey || e.altKey || $('#dialog').open) return;
     const v = app.active;

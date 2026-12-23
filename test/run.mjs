@@ -95,7 +95,8 @@ if (has('emri_small.dcm')) {
   const rle = Buffer.alloc(66); rle.writeUInt32LE(1, 0); rle.writeUInt32LE(64, 4); rle[64] = 0x81;
   await fails('RLE frame claiming 30000 x 30000', image('1.2.840.10008.1.2.5', 30000, 30000, rle), /too large/);
 
-  // Deflated DICOM bomb exceeding maxInflateBytes throws cleanly (not _truncated)
+  // Deflated DICOM: full-scan bomb throws, oversized header with stopAtPixel throws,
+  // and normal deflated file with small header + large pixel data succeeds with stopAtPixel
   {
     const raw = Buffer.alloc(128 * 1024);
     const deflated = zlib.deflateRawSync(raw);
@@ -104,6 +105,22 @@ if (has('emri_small.dcm')) {
     try { await readDicom(new Uint8Array(dcm), { maxInflateBytes: 16384 }); }
     catch (err) { errMsg = err.message; }
     ok(/size limit/i.test(errMsg), `deflate bomb rejected cleanly: ${errMsg}`);
+
+    let hdrErr = '';
+    try { await readDicom(new Uint8Array(dcm), { stopAtPixel: true, maxInflateBytes: 16384 }); }
+    catch (err) { hdrErr = err.message; }
+    ok(/size limit/i.test(hdrErr), `deflate header exceeding limit rejected cleanly: ${hdrErr}`);
+
+    const smallHeaderBigPixels = Buffer.concat([
+      el(0x10, 0x10, 'PN', 'DOE^JANE'),
+      el(0x28, 0x10, 'US', us(256)),
+      el(0x28, 0x11, 'US', us(256)),
+      el(0x7fe0, 0x10, 'OB', Buffer.alloc(128 * 1024)),
+    ]);
+    const bigDfl = Buffer.concat([pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1.99'), zlib.deflateRawSync(smallHeaderBigPixels)]);
+    const dsHdr = await readDicom(new Uint8Array(bigDfl), { stopAtPixel: true, maxInflateBytes: 16384 });
+    ok(!!dsHdr._pixel && !dsHdr._truncated && dsHdr['00100010'] === 'DOE^JANE' && dsHdr['00280010'] === 256,
+      'deflated file with small header + large pixels succeeds on stopAtPixel prefix');
   }
 
   // Deeply nested sequences (> 32) throw cleanly (not _truncated)
@@ -195,8 +212,17 @@ if (has('emri_small.dcm')) {
   {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'viewscan-test-'));
     const scansDir = path.join(tmp, 'scans');
+    const sampleProj = path.join(scansDir, 'SynthProj');
     const cacheDir = path.join(tmp, 'cache');
-    fs.mkdirSync(scansDir);
+    fs.mkdirSync(sampleProj, { recursive: true });
+    // Tiny valid DICOM file (< HEAD_BYTES) + zero-byte .dcm file to exercise short-read headerOf()
+    const tinyDcm = Buffer.concat([
+      pre, el(2, 0x10, 'UI', '1.2.840.10008.1.2.1\0'),
+      el(0x08, 0x60, 'CS', 'MR'), el(0x20, 0x0d, 'UI', '1.2.3.4'), el(0x20, 0x0e, 'UI', '1.2.3.5'),
+      el(0x28, 0x10, 'US', us(4)), el(0x28, 0x11, 'US', us(4)), el(0x7fe0, 0x10, 'OB', Buffer.alloc(16)),
+    ]);
+    fs.writeFileSync(path.join(sampleProj, 'tiny.dcm'), tinyDcm);
+    fs.writeFileSync(path.join(sampleProj, 'empty.dcm'), Buffer.alloc(0));
     const port = 18900 + Math.floor(Math.random() * 900);
     const serverPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'server.js');
     const child = spawn(process.execPath, [serverPath], {
@@ -258,9 +284,22 @@ if (has('emri_small.dcm')) {
       const validBody = JSON.stringify({ v: 1, dims: [8, 8, 8], origin: [0, 0, 0], dx: [1, 0, 0], dy: [0, 1, 0], dz: [0, 0, 1], marks: 1, gz: 'H4sIAAAAAAAAA2NgGAWjYBSMglEwCogHAwA=' });
       const fixOk = await req('PUT', '/api/fix/s1', { Authorization: auth, Host: host, Origin: `http://${host}`, 'Content-Type': 'application/json' }, validBody);
       const fixRead = await req('GET', '/api/fix/s1', { Authorization: auth });
+      const conc = await Promise.all(Array.from({ length: 5 }, () => req('PUT', '/api/fix/s1', { Authorization: auth, Host: host, Origin: `http://${host}`, 'Content-Type': 'application/json' }, validBody)));
+      const tmpLeft = fs.readdirSync(path.join(cacheDir, 'fixes')).filter((f) => f.endsWith('.tmp'));
       ok(fixNullOrigin.status === 403 && fixBadCt.status === 415 && fixBadJson.status === 400 && fixBadShape.status === 400
-        && fixTooBig.status === 413 && fixOk.status === 200 && fixRead.body === validBody,
-        'PUT /api/fix validates origin/null, content-type, JSON shape, and 4 MB cap');
+        && fixTooBig.status === 413 && fixOk.status === 200 && fixRead.body === validBody
+        && conc.every((r) => r.status === 200) && tmpLeft.length === 0,
+        'PUT /api/fix validates origin/null, content-type, JSON shape, 4 MB cap, and atomic unique tmp');
+
+      // Wait briefly for initial index to finish and verify tiny.dcm was indexed without empty.dcm crashing it
+      let lib = null;
+      for (let i = 0; i < 30; i++) {
+        lib = JSON.parse((await req('GET', '/api/library', { Authorization: auth })).body);
+        if (lib.status === 'ready') break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      ok(lib && lib.status === 'ready' && lib.studies.length === 1 && lib.studies[0].project === 'SynthProj',
+        'server headerOf indexes small DICOM file cleanly and survives 0-byte .dcm');
     } finally {
       child.kill();
       await new Promise((r) => child.once('exit', r));

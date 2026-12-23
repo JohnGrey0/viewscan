@@ -205,33 +205,38 @@ function readFragments(c) {
   return frags;
 }
 
-async function inflateRaw(bytes, maxBytes = MAX_INFLATE_FULL) {
+async function inflateRaw(bytes, maxBytes = MAX_INFLATE_FULL, allowPrefix = false) {
   // Read chunk by chunk and keep what was produced: deflated files are padded
   // after the end of the stream, which strict decoders report as an error.
   const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
   const chunks = [];
   let total = 0;
-  let tooLarge = false;
+  let hitLimit = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      total += value.length;
-      if (total > maxBytes) {
-        tooLarge = true;
+      if (total + value.length > maxBytes) {
+        hitLimit = true;
+        if (allowPrefix && total < maxBytes) {
+          const take = maxBytes - total;
+          chunks.push(value.subarray(0, take));
+          total += take;
+        }
         await reader.cancel().catch(() => {});
         break;
       }
       chunks.push(value);
+      total += value.length;
     }
   } catch (err) {
     if (!total) throw err;
   }
-  if (tooLarge) throw new Error(`Deflated DICOM data exceeds size limit (${maxBytes} bytes)`);
+  if (hitLimit && !allowPrefix) throw new Error(`Deflated DICOM data exceeds size limit (${maxBytes} bytes)`);
   const out = new Uint8Array(total);
   let o = 0;
   for (const c of chunks) { out.set(c, o); o += c.length; }
-  return out;
+  return { bytes: out, hitLimit };
 }
 
 /**
@@ -275,10 +280,13 @@ export async function readDicom(bytes, opts = {}) {
     ds._ts = /^[A-Z]{2}$/.test(vr) ? TS.EXPLICIT_LE : TS.IMPLICIT_LE;
   }
 
+  let inflateHitLimit = false;
+  let inflateMaxBytes = MAX_INFLATE_FULL;
   if (ds._ts === TS.DEFLATE_LE) {
-    const maxBytes = opts.maxInflateBytes ?? (opts.stopAtPixel ? MAX_INFLATE_HEADER : MAX_INFLATE_FULL);
-    const inflated = await inflateRaw(bytes.subarray(c.off), maxBytes);
-    bytes = inflated;
+    inflateMaxBytes = opts.maxInflateBytes ?? (opts.stopAtPixel ? MAX_INFLATE_HEADER : MAX_INFLATE_FULL);
+    const inflated = await inflateRaw(bytes.subarray(c.off), inflateMaxBytes, !!opts.stopAtPixel);
+    bytes = inflated.bytes;
+    inflateHitLimit = inflated.hitLimit;
     dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     c.bytes = bytes; c.dv = dv; c.off = 0;
   }
@@ -290,6 +298,9 @@ export async function readDicom(bytes, opts = {}) {
   } catch (err) {
     if (!(err instanceof Truncated) && !(err instanceof RangeError)) throw err;
     ds._truncated = true;
+  }
+  if (inflateHitLimit && !ds._pixel) {
+    throw new Error(`Deflated DICOM data exceeds size limit (${inflateMaxBytes} bytes)`);
   }
   if (!ds._pixel && c.stopAtPixel && c.off + 8 > bytes.length && opts.partial) ds._truncated = true;
   ds._bytes = bytes;
